@@ -1,0 +1,33 @@
+# Deployment blueprint for AI Trader V2 persistent 7-second Python worker.
+# NOTE: A continuously running 7s background worker requires a persistent host
+# (NOT Vercel Hobby Serverless or Supabase pg_cron).
+services:
+  - type: web
+    name: ai-trader-v2-api
+    env: python
+    region: singapore
+    plan: free
+    buildCommand: "pip install -r backend/requirements.txt"
+    startCommand: "cd backend && uvicorn main:app --host 0.0.0.0 --port $PORT"
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.10
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: ANGEL_API_KEY
+        sync: false
+      - key: ANGEL_CLIENT_CODE
+        sync: false
+      - key: ANGEL_PIN
+        sync: false
+      - key: ANGEL_TOTP_SECRET
+        sync: false
+      - key: ANGEL_CLIENT_PUBLIC_IP
+        sync: false
+      - key: API_ADMIN_TOKEN
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
