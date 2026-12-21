@@ -1,0 +1,34 @@
+{
+  "strategy_name": "ApexPulse V13 — 1M Complete",
+  "strategy_version": "v13.1m-python-port-1",
+  "source_directory": "pine-python",
+  "vendored_engine": "backend/app/strategy/vendor/apexpulse.py",
+  "modification_policy": "UNMODIFIED — zero edits to vendor/apexpulse.py",
+  "default_signal_config": {
+    "auto_market": true,
+    "lock_on_close": true,
+    "use_adaptive": true,
+    "min_quality_show": 0,
+    "block_exhaust_lbl": false,
+    "block_chop_lbl": false,
+    "use_mtf": true,
+    "htf1_tf": "5",
+    "htf2_tf": "15"
+  },
+  "signal_mapping": {
+    "BUY": "CE",
+    "SELL": "PE",
+    "HOLD": null
+  },
+  "parity_status": "SELF_TESTED_INTERNAL_ONLY — TradingView CSV parity export pending",
+  "sha256_hashes": {
+    "apexpulse.py": "BBD306B0D8ABD3E29E5AD1AB06F97E2EAEBA5021C63FAFAA3BC6B528520C80A9",
+    "Pine-script.txt": "12A879E19EDB5E796A92DF48EA9E37CA71BFCD50716C4806751A43DEB2479D67",
+    "parity_test.py": "DFB998867264EB85BEA7E8B5158678CFB903E051C054F32B7F5B313897F9AAEF",
+    "test_apexpulse.py": "FFDC85AAD2507C270206E79AB0FB7F75F9E02010E343D10E432676B7B0940BC3",
+    "live_example.py": "D12AF2781ABEE9A159727735F22678D8770CA3FF5D5AD90972B113A34327F8E0",
+    "pine_debug_part1.pine": "02CEB46A5A4144AE9FDFCD5AF61B24FE8274793A7CE78363218A1AA04C470CFF",
+    "pine_debug_part2.pine": "616C667E0D6C08CE634316CC638AD16F78CAE50AF970866EBFCE6DF0B37A60D0",
+    "README.md": "036431A34CF5C9E4B9C3EA8944445B70886C4E95FB4AB2CBC8F9AA3075CE9F4A"
+  }
+}
