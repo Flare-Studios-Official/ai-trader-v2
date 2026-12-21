@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
@@ -19,6 +20,7 @@ from app.config import (
     PRIORITY_ORDER,
     Settings,
 )
+from app.database.repository import SupabaseRepository
 from app.database.store import SupabaseRestClient
 from app.instruments.resolver import select_near_atm_option_contract
 from app.market_data.angel_one import AngelOneError, AngelOneSmartApiClient
@@ -81,6 +83,7 @@ class AppRuntime:
         )
         self.angel = AngelOneSmartApiClient(self.settings)
         self.db = SupabaseRestClient(self.settings)
+        self.repo = SupabaseRepository(self.db)
         self.worker_last_heartbeat: Optional[datetime] = None
 
 
@@ -93,13 +96,29 @@ def verify_admin_token(
     x_admin_token: Optional[str] = Header(default=None),
     authorization: Optional[str] = Header(default=None),
 ) -> None:
-    """Protect state-changing routes when API_ADMIN_TOKEN is configured."""
+    """
+    Fail-closed authentication guard for every state-changing endpoint.
+
+    - If API_ADMIN_TOKEN is NOT configured on the server -> reject with 503 (never expose mutating controls publicly!).
+    - If header token is missing or invalid -> reject with 401 (constant-time comparison).
+    """
     rt: AppRuntime = request.app.state.runtime
     expected = rt.settings.api_admin_token
     if not expected:
-        return
-    bearer = authorization.replace("Bearer ", "", 1).strip() if authorization and authorization.startswith("Bearer ") else ""
-    if x_admin_token != expected and bearer != expected:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "AUTH_NOT_CONFIGURED",
+                "message": "State-changing endpoints are locked until API_ADMIN_TOKEN is configured on the server.",
+            },
+        )
+    bearer = (
+        authorization.replace("Bearer ", "", 1).strip()
+        if authorization and authorization.startswith("Bearer ")
+        else ""
+    )
+    candidate = x_admin_token or bearer
+    if not candidate or not secrets.compare_digest(candidate, expected):
         raise HTTPException(
             status_code=401,
             detail={"code": "UNAUTHORIZED", "message": "Valid admin token required."},
@@ -310,10 +329,18 @@ def build_router() -> APIRouter:
         )
         ws_status = "HEALTHY" if rt.angel.ws_connected else "DISCONNECTED"
 
-        # Honest worker health: NEVER reports HEALTHY unless a real persistent worker heartbeat is fresh!
+        # Honest worker health: check DB heartbeat as well as local heartbeat!
+        hb_ts = rt.worker_last_heartbeat
+        if hb_ts is None and rt.repo.enabled:
+            db_hb = await rt.repo.load_latest_heartbeat()
+            if db_hb and db_hb.get("updated_at"):
+                try:
+                    hb_ts = datetime.fromisoformat(str(db_hb["updated_at"]).replace("Z", "+00:00"))
+                except ValueError:
+                    hb_ts = None
         hb_fresh = False
-        if rt.worker_last_heartbeat is not None:
-            hb_fresh = (now - rt.worker_last_heartbeat).total_seconds() <= 21
+        if hb_ts is not None:
+            hb_fresh = (now - hb_ts).total_seconds() <= 21
         scheduler_status = "HEALTHY" if hb_fresh else "STOPPED"
         engine_status = "HEALTHY" if hb_fresh else "DISCONNECTED"
 
@@ -336,7 +363,7 @@ def build_router() -> APIRouter:
             scheduler_status=scheduler_status,  # type: ignore[arg-type]
             replay_engine_status="HEALTHY" if ok_hash else "DEGRADED",
             scheduler_interval_seconds=LOCKED_SCHEDULER_INTERVAL_SECONDS,
-            last_scheduler_run_at=rt.worker_last_heartbeat.isoformat() if rt.worker_last_heartbeat else None,
+            last_scheduler_run_at=hb_ts.isoformat() if hb_ts else None,
             last_data_sync_at=rt.angel.last_success_at.isoformat() if rt.angel.last_success_at else None,
             latest_error=rt.angel.last_error,
             latest_warning=(
