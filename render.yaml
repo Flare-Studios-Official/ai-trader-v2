@@ -1,6 +1,8 @@
-# Deployment blueprint for AI Trader V2 persistent 7-second Python worker.
-# NOTE: A continuously running 7s background worker requires a persistent host
-# (NOT Vercel Hobby Serverless or Supabase pg_cron).
+# Deployment blueprint for the AI Trader V2 FastAPI web service.
+# NOTE: Render's free tier runs `web` services only — a continuously running
+# 7-second background worker (backend/worker.py via backend/Dockerfile) must
+# be deployed on a persistent container host (VPS / Docker / paid worker).
+# Vercel Hobby Serverless and Supabase pg_cron (60s min) cannot host a 7s loop.
 services:
   - type: web
     name: ai-trader-v2-api

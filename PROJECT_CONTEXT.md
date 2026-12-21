@@ -3,10 +3,11 @@
 ## Purpose
 AI Trader V2 is a personal, Indian-market, options-focused **paper-trading** platform built as a fresh repository (`Flare-Studios-Official/ai-trader-v2`), separate from the legacy MathHub.pro AI Trader.
 
-## Division of Responsibility
-- **Frontend (this repository / Antigravity):** UI/UX, responsive pages, charts, forms, state management, typed API contract, API client adapter, isolated Demo Preview mode, and integration documentation.
-- **Backend (developed separately by Claude):** Trading engine, ApexPulse V13 (1m) execution, Angel One SmartAPI market data, candle reconstruction, paper broker, ledger, database, scheduler, full-session replay engine, risk controls, and exchange calendar.
-- **Later Integration:** Connect Claude's backend via `VITE_API_BASE_URL` (and optional `VITE_WS_URL`) without redesigning the frontend.
+## Repository Status & Architecture
+- **Frontend (`src/`):** React 19 + TypeScript 5.8 + Vite 6 + Tailwind v4 UI/UX, responsive pages, TradingView Lightweight Charts v5, Recharts, typed API contract, API client adapter, and isolated Demo Preview mode.
+- **Backend (`backend/`):** Python 3.12 FastAPI API (`api/index.py` + `vercel.json` for serverless REST), unmodified vendored **ApexPulse V13 (1m)** brain (`backend/app/strategy/vendor/apexpulse.py`), Angel One SmartAPI adapter, candle validator & 1m→5m/15m reconstruction, Decimal-safe paper broker, exchange calendar, consolidated Full Replay engine, and portable persistent 7-second worker (`backend/worker.py`).
+- **Database (`supabase/migrations/`):** Supabase PostgreSQL 17 (`xuuqwhgckjjzuxfhqtlu`), 17 RLS-protected tables with atomic one-open-position partial unique index.
+- **Integration:** Connect frontend to backend via `VITE_API_BASE_URL` (leave blank for honest Disconnected mode). Live streaming and expired option-contract replay remain **pending Angel One credentials** and a persistent container host for the locked **7-second** worker.
 
 ## Locked V2 Product Requirements
 1. **Markets supported:** `NIFTY`, `SENSEX`, `BANKNIFTY`, `BANKEX`.

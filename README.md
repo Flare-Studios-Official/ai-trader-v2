@@ -1,8 +1,8 @@
-# AI Trader V2 — Frontend
+# AI Trader V2
 
-Sleek, responsive, API-ready React + TypeScript + Vite frontend for **AI Trader V2** (Indian index options paper-trading terminal for `NIFTY`, `SENSEX`, `BANKNIFTY`, and `BANKEX`).
+Sleek, responsive, API-ready React + TypeScript + Vite frontend paired with a Python FastAPI backend and unmodified **ApexPulse V13** strategy engine for **AI Trader V2** (Indian index options paper-trading terminal for `NIFTY`, `SENSEX`, `BANKNIFTY`, and `BANKEX`).
 
-> **Important:** This repository currently contains the **frontend only**. The backend (trading engine, ApexPulse V13 strategy, Angel One SmartAPI integration, paper broker, scheduler, and replay engine) is being developed separately by Claude against [`BACKEND_INTEGRATION_CONTRACT.md`](./BACKEND_INTEGRATION_CONTRACT.md). Real-money trading is permanently **DISABLED**.
+> **Important:** Real-money trading is permanently **DISABLED**. The repository now contains both the frontend (`src/`), the Python backend (`backend/`), Vercel API entrypoint (`api/index.py`), Supabase V2 schema migration (`supabase/migrations/`), and backend docs (`ARCHITECTURE.md`, `DATABASE.md`, `DEPLOYMENT.md`, etc.). Live streaming and expired option-contract replay remain **pending Angel One credentials** and a persistent host for the locked **7-second** worker (`backend/worker.py`).
 
 ## Tech Stack
 - React 19 + TypeScript 5.8 + Vite 6

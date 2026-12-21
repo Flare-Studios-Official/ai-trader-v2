@@ -3,15 +3,21 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from decimal import Decimal
+from pathlib import Path
 from typing import List, Tuple
 
 from dotenv import load_dotenv
 
-load_dotenv()
+# Always load backend/.env regardless of cwd (e.g., repo root or api/index.py), without overriding OS env
+_BACKEND_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+if _BACKEND_ENV_FILE.exists():
+    load_dotenv(_BACKEND_ENV_FILE, override=False)
+load_dotenv(override=False)
 
 MARKET_SYMBOLS: Tuple[str, ...] = ("NIFTY", "SENSEX", "BANKNIFTY", "BANKEX")
 PRIORITY_ORDER: Tuple[str, ...] = ("NIFTY", "SENSEX", "BANKNIFTY", "BANKEX")
 
+# Locked V2 product constants
 LOCKED_SCHEDULER_INTERVAL_SECONDS = 7
 LOCKED_STARTING_CAPITAL_INR = Decimal("30000.00")
 LOCKED_RESERVED_CAPITAL_INR = Decimal("5000.00")
@@ -20,11 +26,13 @@ LOCKED_FORCE_CLOSE_TIME_IST = "15:20"
 DEFAULT_REPLAY_SCHEDULE_IST = "18:00"
 APP_TIMEZONE = "Asia/Kolkata"
 APP_VERSION = "2.0.0-backend"
-REAL_TRADING_ENABLED = False
+REAL_TRADING_ENABLED = False  # Permanently disabled in V2
 
 
 @dataclass(frozen=True)
 class Settings:
+    """Server-side runtime settings. Secrets are read from environment only."""
+
     env: str = field(default_factory=lambda: os.getenv("APP_ENV", "production"))
     cors_origins: List[str] = field(
         default_factory=lambda: [
@@ -36,12 +44,18 @@ class Settings:
             if o.strip()
         ]
     )
+
+    # Supabase V2 (server-only service role key MUST never be exposed to frontend)
     supabase_url: str = field(default_factory=lambda: os.getenv("SUPABASE_URL", "").rstrip("/"))
     supabase_service_key: str = field(
         default_factory=lambda: os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
     )
     supabase_anon_key: str = field(default_factory=lambda: os.getenv("SUPABASE_ANON_KEY", ""))
+
+    # Optional admin API token protecting state-changing endpoints when deployed publicly
     api_admin_token: str = field(default_factory=lambda: os.getenv("API_ADMIN_TOKEN", ""))
+
+    # Angel One SmartAPI (backend only)
     angel_api_key: str = field(default_factory=lambda: os.getenv("ANGEL_API_KEY", ""))
     angel_client_code: str = field(default_factory=lambda: os.getenv("ANGEL_CLIENT_CODE", ""))
     angel_pin: str = field(default_factory=lambda: os.getenv("ANGEL_PIN", ""))
@@ -49,6 +63,8 @@ class Settings:
     angel_client_public_ip: str = field(
         default_factory=lambda: os.getenv("ANGEL_CLIENT_PUBLIC_IP", "")
     )
+
+    # Engine & replay settings (scheduler interval is locked to 7s)
     scheduler_interval_seconds: int = LOCKED_SCHEDULER_INTERVAL_SECONDS
     starting_capital_inr: Decimal = LOCKED_STARTING_CAPITAL_INR
     reserved_capital_inr: Decimal = LOCKED_RESERVED_CAPITAL_INR

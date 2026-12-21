@@ -35,11 +35,13 @@ MARKET_STRIKE_STEP: Dict[str, int] = {
     "BANKEX": 100,
 }
 
+# Standard Indian F&O regular session times (IST)
 PRE_OPEN_TIME = time(9, 0)
 MARKET_OPEN_TIME = time(9, 15)
 FORCE_CLOSE_TIME = time(15, 20)
 MARKET_CLOSE_TIME = time(15, 30)
 
+# Default holiday table — dynamically extended/overridden from `market_calendar` DB table.
 DEFAULT_HOLIDAYS: Dict[date, str] = {
     date(2026, 1, 26): "Republic Day",
     date(2026, 3, 3): "Holi",
@@ -63,8 +65,8 @@ DEFAULT_HOLIDAYS: Dict[date, str] = {
 class SessionInfo:
     market: str
     exchange: str
-    state: str
-    trading_date: str
+    state: str  # OPEN | PRE_OPEN | POST_CLOSE | CLOSED | HOLIDAY
+    trading_date: str  # YYYY-MM-DD (IST)
     is_holiday: bool
     holiday_name: Optional[str]
     open_time_utc: Optional[str]
@@ -74,6 +76,12 @@ class SessionInfo:
 
 
 class ExchangeCalendar:
+    """
+    Exchange-calendar-aware session calculator in Asia/Kolkata (IST).
+
+    Supports dynamic holiday/special-session overrides loaded from Supabase `market_calendar`.
+    """
+
     def __init__(
         self,
         holidays: Optional[Dict[date, str]] = None,
@@ -116,6 +124,7 @@ class ExchangeCalendar:
         t = now.time()
         exchange = MARKET_EXCHANGE.get(market, "NSE")
         is_open_day, reason = self.is_trading_day(today)
+
         open_utc, force_utc, close_utc = self.session_bounds_utc(today)
 
         if not is_open_day:
@@ -168,14 +177,24 @@ class ExchangeCalendar:
         ok, _ = self.is_trading_day(now_ist.date())
         if not ok:
             return False
-        return FORCE_CLOSE_TIME <= now_ist.time() <= time(15, 45)
+        # Remain True past 15:45 IST so a late worker restart never leaves an overnight position open.
+        return now_ist.time() >= FORCE_CLOSE_TIME
 
     def latest_completed_trading_day(self, now_utc: Optional[datetime] = None) -> date:
+        """
+        Return the latest COMPLETED exchange trading session (never blindly yesterday).
+
+        - On a trading day at/after 15:35 IST -> today is completed.
+        - On a trading day before 15:35 IST -> previous trading day (skipping weekends & holidays).
+        - On a weekend/holiday -> most recent prior trading day.
+        """
         now_ist = (now_utc or datetime.now(timezone.utc)).astimezone(IST)
         today = now_ist.date()
         is_open_day, _ = self.is_trading_day(today)
+
         if is_open_day and now_ist.time() >= time(15, 35):
             return today
+
         cursor = today - timedelta(days=1)
         for _ in range(30):
             ok, _ = self.is_trading_day(cursor)
