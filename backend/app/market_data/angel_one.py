@@ -33,6 +33,8 @@ class AngelOneError(RuntimeError):
 
 
 class RateLimiter:
+    """Async token-spacing rate limiter protecting Angel One SmartAPI quotas."""
+
     def __init__(self, min_interval_seconds: float = 0.4) -> None:
         self._min_interval = min_interval_seconds
         self._last_call = 0.0
@@ -48,6 +50,7 @@ class RateLimiter:
 
 
 def parse_broker_expiry(expiry_raw: str) -> Optional[str]:
+    """Convert Angel One DDMMMYYYY (e.g. 24DEC2026) into ISO YYYY-MM-DD."""
     if not expiry_raw:
         return None
     raw = expiry_raw.strip().upper()
@@ -63,9 +66,11 @@ def normalize_scrip_master_options(
     rows: List[Dict[str, Any]],
     underlying: str,
 ) -> List[OptionContract]:
+    """Normalize Angel One scrip master JSON into verified OptionContract objects."""
     option_exch = MARKET_OPTION_EXCHANGE.get(underlying)
     if not option_exch:
         return []
+
     contracts: List[OptionContract] = []
     for row in rows:
         if str(row.get("name", "")).upper() != underlying:
@@ -81,21 +86,27 @@ def normalize_scrip_master_options(
             option_type = "PE"
         else:
             continue
+
         expiry_raw = str(row.get("expiry", "")).strip()
         expiry_iso = parse_broker_expiry(expiry_raw)
         if not expiry_iso:
             continue
+
         try:
+            # Angel One scrip master encodes option strikes multiplied by 100 (e.g. 2450000 for NIFTY 24500, 8000000 for SENSEX 80000).
+            # Using >= 500000 avoids corrupting already-normalized index strikes like 24500 or 80000.
             raw_strike = Decimal(str(row.get("strike", "0")))
-            strike = (raw_strike / Decimal("100")) if raw_strike >= Decimal("10000") else raw_strike
+            strike = (raw_strike / Decimal("100")) if raw_strike >= Decimal("500000") else raw_strike
             lot_size = int(float(str(row.get("lotsize", "0"))))
             tick_size = Decimal(str(row.get("tick_size", "5"))) / Decimal("100")
             if tick_size <= 0:
                 tick_size = Decimal("0.05")
         except Exception:
             continue
+
         if lot_size <= 0 or strike <= 0:
             continue
+
         contracts.append(
             OptionContract(
                 underlying=underlying,
@@ -111,10 +122,22 @@ def normalize_scrip_master_options(
                 instrument_type="OPTIDX",
             )
         )
+
     return contracts
 
 
 class AngelOneSmartApiClient:
+    """
+    Production Angel One SmartAPI adapter.
+
+    Separates:
+    - TOTP authentication & token caching
+    - Rate-limited REST quote & historical 1m candles
+    - Instrument master download & normalization
+    - Managed single WebSocket Streaming 2.0 connection with backoff + jitter
+    - Zero secrets printed in logs or exceptions
+    """
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._jwt_token: Optional[str] = None
@@ -151,6 +174,7 @@ class AngelOneSmartApiClient:
                 "ANGEL_NOT_CONFIGURED",
                 "Angel One SmartAPI credentials are not configured in backend environment.",
             )
+
         async with self._auth_lock:
             now = datetime.now(timezone.utc)
             if (
@@ -161,6 +185,7 @@ class AngelOneSmartApiClient:
                 and now < self._jwt_expires_at
             ):
                 return self._jwt_token, self._feed_token
+
             totp = pyotp.TOTP(self.settings.angel_totp_secret.replace(" ", "")).now()
             async with httpx.AsyncClient(timeout=15.0) as client:
                 resp = await client.post(
@@ -172,13 +197,18 @@ class AngelOneSmartApiClient:
                         "totp": totp,
                     },
                 )
-            data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-            if resp.status_code != 200 or not data.get("status") or not data.get("data", {}).get("jwtToken"):
+            is_json = resp.headers.get("content-type", "").lower().startswith("application/json")
+            data = resp.json() if is_json else {}
+            payload_data = data.get("data") if isinstance(data, dict) else None
+            if not isinstance(payload_data, dict):
+                payload_data = {}
+            if resp.status_code != 200 or not data.get("status") or not payload_data.get("jwtToken"):
                 msg = str(data.get("message") or f"Angel One login failed (HTTP {resp.status_code})")
                 self.last_error = msg
                 raise AngelOneError("ANGEL_AUTH_FAILED", msg)
-            self._jwt_token = str(data["data"]["jwtToken"])
-            self._feed_token = str(data["data"].get("feedToken") or "")
+
+            self._jwt_token = str(payload_data["jwtToken"])
+            self._feed_token = str(payload_data.get("feedToken") or "")
             self._jwt_expires_at = now + timedelta(hours=6)
             self.last_success_at = now
             return self._jwt_token, self._feed_token
@@ -187,6 +217,7 @@ class AngelOneSmartApiClient:
         clean = {k: sorted(set(v)) for k, v in exchange_tokens.items() if v}
         if not clean:
             return []
+
         jwt, _ = await self.authenticate(force_refresh=False)
         for attempt in range(2):
             await self._quote_limiter.wait()
@@ -199,19 +230,22 @@ class AngelOneSmartApiClient:
             if resp.status_code == 401 and attempt == 0:
                 jwt, _ = await self.authenticate(force_refresh=True)
                 continue
-            data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-            if not data.get("status"):
-                code = str(data.get("errorcode") or f"HTTP_{resp.status_code}")
+            is_json = resp.headers.get("content-type", "").lower().startswith("application/json")
+            data = resp.json() if is_json else {}
+            if not isinstance(data, dict) or not data.get("status"):
+                code = str((data.get("errorcode") if isinstance(data, dict) else None) or f"HTTP_{resp.status_code}")
                 if attempt == 0 and code == "AG8001":
                     jwt, _ = await self.authenticate(force_refresh=True)
                     continue
-                msg = str(data.get("message") or "Angel One quote request failed")
+                msg = str((data.get("message") if isinstance(data, dict) else None) or "Angel One quote request failed")
                 self.last_error = msg
                 raise AngelOneError("ANGEL_QUOTE_FAILED", msg)
+
             now = datetime.now(timezone.utc)
             self.last_success_at = now
             quotes: List[MarketQuote] = []
-            for item in data.get("data", {}).get("fetched", []):
+            fetched_items = (data.get("data") or {}).get("fetched") if isinstance(data.get("data"), dict) else []
+            for item in fetched_items or []:
                 try:
                     quotes.append(
                         MarketQuote(
@@ -234,6 +268,7 @@ class AngelOneSmartApiClient:
                 except Exception:
                     continue
             return quotes
+
         raise AngelOneError("ANGEL_QUOTE_RETRIES_EXHAUSTED", "Quote request exhausted retries.")
 
     async def get_live_quote(self, exchange: str, token: str, market: str) -> MarketQuote:
@@ -244,11 +279,17 @@ class AngelOneSmartApiClient:
         raise AngelOneError("QUOTE_NOT_FOUND", f"No quote returned for {exchange}:{token}")
 
     async def get_historical_1m_candles(
-        self, exchange: str, token: str, from_dt_utc: datetime, to_dt_utc: datetime
+        self,
+        exchange: str,
+        token: str,
+        from_dt_utc: datetime,
+        to_dt_utc: datetime,
     ) -> List[OHLCVBar]:
+        """Fetch real 1-minute historical candles. Never fabricates missing bars."""
         from_ist = from_dt_utc.astimezone(IST).strftime("%Y-%m-%d %H:%M")
         to_ist = to_dt_utc.astimezone(IST).strftime("%Y-%m-%d %H:%M")
         jwt, _ = await self.authenticate(force_refresh=False)
+
         for attempt in range(3):
             await self._hist_limiter.wait()
             try:
@@ -269,6 +310,7 @@ class AngelOneSmartApiClient:
                     raise AngelOneError("ANGEL_NETWORK_ERROR", f"Historical fetch failed: {exc}", retryable=True) from exc
                 await asyncio.sleep(0.8 * (2**attempt) + random.uniform(0, 0.25))
                 continue
+
             text = resp.text
             if resp.status_code == 403 or "exceeding access rate" in text.lower():
                 if attempt < 2:
@@ -278,17 +320,20 @@ class AngelOneSmartApiClient:
             if resp.status_code == 401 and attempt == 0:
                 jwt, _ = await self.authenticate(force_refresh=True)
                 continue
+
             try:
                 payload = resp.json()
             except ValueError as exc:
                 raise AngelOneError("BAD_RESPONSE", f"Non-JSON response (HTTP {resp.status_code})") from exc
-            if not payload.get("status"):
-                code = str(payload.get("errorcode") or "NO_HISTORY")
-                msg = str(payload.get("message") or f"No historical candles ({resp.status_code})")
+
+            if not isinstance(payload, dict) or not payload.get("status"):
+                code = str((payload.get("errorcode") if isinstance(payload, dict) else None) or "NO_HISTORY")
+                msg = str((payload.get("message") if isinstance(payload, dict) else None) or f"No historical candles ({resp.status_code})")
                 if attempt == 0 and code == "AG8001":
                     jwt, _ = await self.authenticate(force_refresh=True)
                     continue
                 raise AngelOneError(code, msg)
+
             self.last_success_at = datetime.now(timezone.utc)
             bars: List[OHLCVBar] = []
             for row in payload.get("data") or []:
@@ -315,11 +360,16 @@ class AngelOneSmartApiClient:
                 except Exception:
                     continue
             return bars
+
         raise AngelOneError("RETRIES_EXHAUSTED", "Historical candle retries exhausted", retryable=True)
 
     async def fetch_option_contracts(self, underlying: str, max_age_hours: int = 12) -> List[OptionContract]:
         now = datetime.now(timezone.utc)
-        if not self._scrip_cache or not self._scrip_cached_at or (now - self._scrip_cached_at) > timedelta(hours=max_age_hours):
+        if (
+            not self._scrip_cache
+            or not self._scrip_cached_at
+            or (now - self._scrip_cached_at) > timedelta(hours=max_age_hours)
+        ):
             async with httpx.AsyncClient(timeout=45.0) as client:
                 resp = await client.get(ANGEL_SCRIP_MASTER_URL)
                 resp.raise_for_status()
@@ -333,11 +383,17 @@ class AngelOneSmartApiClient:
         on_message: Callable[[bytes | str], Awaitable[None]],
         stop_event: asyncio.Event,
     ) -> None:
+        """
+        Single managed Angel One WebSocket Streaming 2.0 connection.
+        Never spawns a new connection per 7-second tick; reconnects with exponential backoff + jitter.
+        """
         import json
+
         import websockets
 
         exchange_type_map = {"NSE": 1, "NFO": 2, "BSE": 3, "BFO": 4}
         backoff = 1.0
+
         while not stop_event.is_set():
             try:
                 jwt, feed_token = await self.authenticate(force_refresh=False)
@@ -348,7 +404,10 @@ class AngelOneSmartApiClient:
                     "x-feed-token": feed_token,
                 }
                 async with websockets.connect(
-                    ANGEL_WS_URL, additional_headers=headers, ping_interval=20, ping_timeout=20
+                    ANGEL_WS_URL,
+                    additional_headers=headers,
+                    ping_interval=20,
+                    ping_timeout=20,
                 ) as ws:
                     self.ws_connected = True
                     backoff = 1.0
@@ -358,11 +417,15 @@ class AngelOneSmartApiClient:
                         if exch in exchange_type_map and toks
                     ]
                     if token_list:
-                        await ws.send(json.dumps({
-                            "correlationID": "ai-trader-v2",
-                            "action": 1,
-                            "params": {"mode": 1, "tokenList": token_list},
-                        }))
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "correlationID": "ai-trader-v2",
+                                    "action": 1,
+                                    "params": {"mode": 1, "tokenList": token_list},
+                                }
+                            )
+                        )
                     while not stop_event.is_set():
                         try:
                             msg = await asyncio.wait_for(ws.recv(), timeout=30.0)

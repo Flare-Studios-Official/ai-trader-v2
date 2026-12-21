@@ -71,12 +71,28 @@ export class BackendApiClient implements TradingApiProvider {
 
       if (!response.ok) {
         const errorBody = isJson ? ((await response.json().catch(() => null)) as Record<string, unknown> | null) : null;
+        const rawDetail = errorBody?.detail;
+        const detailObj =
+          rawDetail && typeof rawDetail === 'object' && !Array.isArray(rawDetail)
+            ? (rawDetail as Record<string, unknown>)
+            : null;
+        const detailMessage =
+          typeof rawDetail === 'string'
+            ? rawDetail
+            : typeof detailObj?.message === 'string'
+              ? detailObj.message
+              : undefined;
         throw new ApiClientError({
-          code: typeof errorBody?.code === 'string' ? errorBody.code : `HTTP_${response.status}`,
+          code:
+            typeof errorBody?.code === 'string'
+              ? errorBody.code
+              : typeof detailObj?.code === 'string'
+                ? detailObj.code
+                : `HTTP_${response.status}`,
           message:
             typeof errorBody?.message === 'string'
               ? errorBody.message
-              : `Backend request failed (${response.status} ${response.statusText})`,
+              : detailMessage ?? `Backend request failed (${response.status} ${response.statusText})`,
           status: response.status,
           requestId: typeof errorBody?.requestId === 'string' ? errorBody.requestId : undefined,
           timestamp: new Date().toISOString(),
