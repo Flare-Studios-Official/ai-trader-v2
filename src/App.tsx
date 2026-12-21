@@ -1,4 +1,4 @@
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppShell } from './components/layout/AppShell';
 import { AppModeProvider } from './hooks/useAppMode';
 import { ThemeProvider } from './hooks/useTheme';
@@ -16,7 +16,7 @@ export function App() {
     <ThemeProvider>
       <ToastProvider>
         <AppModeProvider>
-          <BrowserRouter>
+          <HashRouter>
             <AppShell>
               <Routes>
                 <Route path="/" element={<DashboardPage />} />
@@ -29,7 +29,7 @@ export function App() {
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>
             </AppShell>
-          </BrowserRouter>
+          </HashRouter>
         </AppModeProvider>
       </ToastProvider>
     </ThemeProvider>
