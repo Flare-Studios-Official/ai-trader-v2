@@ -20,6 +20,7 @@ from app.config import (
     Settings,
 )
 from app.database.store import SupabaseRestClient
+from app.instruments.resolver import select_near_atm_option_contract
 from app.market_data.angel_one import AngelOneError, AngelOneSmartApiClient
 from app.paper_broker.broker import PaperBroker
 from app.replay.engine import FullReplayEngine, ReplayReportRecord, ReplaySessionRecord
@@ -55,7 +56,7 @@ from app.schemas import (
     TransactionSchema,
     fmt_dec,
 )
-from app.strategy.adapter import load_manifest, verify_vendor_integrity
+from app.strategy.adapter import ApexPulseAdapter, load_manifest, verify_vendor_integrity
 from app.strategy.timeframe import reconstruct_higher_timeframe
 from app.trading.auto_trade import AutoTradeManager
 from app.trading.engine import LivePaperTradingEngine
@@ -797,18 +798,57 @@ def build_router() -> APIRouter:
         open_utc, _, close_utc = rt.calendar.session_bounds_utc(target_day)
         u_bars: Dict[str, List[Any]] = {}
         p_errors: Dict[str, List[str]] = {}
+        contracts_by_mkt: Dict[str, List[Any]] = {}
+        opt_bars_by_token: Dict[str, List[Any]] = {}
+
         if rt.settings.angel_configured:
             for market in PRIORITY_ORDER:
                 try:
-                    u_bars[market] = await rt.angel.get_historical_1m_candles(
+                    bars = await rt.angel.get_historical_1m_candles(
                         exchange=MARKET_EXCHANGE[market],
                         token=MARKET_INDEX_TOKENS[market],
                         from_dt_utc=open_utc,
                         to_dt_utc=close_utc,
                     )
+                    u_bars[market] = bars
                 except AngelOneError as exc:
                     u_bars[market] = []
                     p_errors[market] = [f"{exc.code}: {exc.message}"]
+                    continue
+
+                if not bars:
+                    continue
+
+                try:
+                    all_contracts = await rt.angel.fetch_option_contracts(market)
+                    contracts_by_mkt[market] = all_contracts
+                    adapter = ApexPulseAdapter(market=market, account_mode="REPLAY", htf_mode="tv_historical")
+                    sigs = [sg for sg in adapter.process_bars(bars) if sg.action in ("BUY", "SELL")]
+                    fetched_tokens: set[str] = set()
+                    for sg in sigs:
+                        c = select_near_atm_option_contract(
+                            all_contracts,
+                            market,
+                            sg.option_type or "CE",
+                            sg.close_price,
+                            target_day.isoformat(),
+                        )
+                        if c is None or c.token in fetched_tokens:
+                            continue
+                        fetched_tokens.add(c.token)
+                        try:
+                            ob = await rt.angel.get_historical_1m_candles(
+                                exchange=c.exchange,
+                                token=c.token,
+                                from_dt_utc=open_utc,
+                                to_dt_utc=close_utc,
+                            )
+                            if ob:
+                                opt_bars_by_token[c.token] = ob
+                        except AngelOneError as exc:
+                            p_errors.setdefault(market, []).append(f"{c.symbol}: {exc.code}")
+                except Exception as exc:
+                    p_errors.setdefault(market, []).append(f"OPTION_FETCH_ERROR: {exc}")
         else:
             for market in PRIORITY_ORDER:
                 u_bars[market] = []
@@ -816,8 +856,8 @@ def build_router() -> APIRouter:
 
         session, _ = rt.replay.run_consolidated_replay(
             underlying_bars_by_market=u_bars,
-            option_contracts_by_market={},
-            option_bars_by_token={},
+            option_contracts_by_market=contracts_by_mkt,
+            option_bars_by_token=opt_bars_by_token,
             trading_date=target_day,
             provider_errors_by_market=p_errors,
         )
