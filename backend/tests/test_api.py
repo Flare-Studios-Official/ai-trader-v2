@@ -5,13 +5,27 @@ from decimal import Decimal
 
 from fastapi.testclient import TestClient
 
+from app.config import Settings
 from app.market_data.angel_one import normalize_scrip_master_options
 from app.market_data.models import OptionContract
 from main import create_app
 
 
+def _isolated_settings() -> Settings:
+    return Settings(
+        supabase_url="",
+        supabase_service_key="",
+        supabase_anon_key="",
+        angel_api_key="",
+        angel_client_code="",
+        angel_pin="",
+        angel_totp_secret="",
+        api_admin_token="",
+    )
+
+
 def test_api_contract_endpoints():
-    app = create_app()
+    app = create_app(_isolated_settings())
     client = TestClient(app)
 
     health = client.get("/api/v1/health")

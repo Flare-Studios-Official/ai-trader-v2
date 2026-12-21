@@ -251,6 +251,7 @@ class FullReplayEngine:
         market_missing: Dict[str, List[str]] = {m: [] for m in PRIORITY_ORDER}
         market_opt_verified: Dict[str, bool] = {m: False for m in PRIORITY_ORDER}
         market_opt_attempted: Dict[str, bool] = {m: False for m in PRIORITY_ORDER}
+        market_blocked_by_priority: Dict[str, int] = {m: 0 for m in PRIORITY_ORDER}
 
         for ts in sorted(bars_by_ts.keys()):
             slice_bars = bars_by_ts[ts]
@@ -319,6 +320,7 @@ class FullReplayEngine:
                         equity_curve.append(replay_acct.current_balance)
 
                 if replay_acct.open_position is not None:
+                    market_blocked_by_priority[market] += 1
                     continue
 
                 # Resolve real option contract eligible at trade time
@@ -429,6 +431,21 @@ class FullReplayEngine:
                 dq.status = "VERIFIED_ACTUAL"
                 dq.option_data_verified = True
                 m_msg = "Verified underlying 1m session; zero ApexPulse flip signals emitted."
+            elif (
+                market_blocked_by_priority[market] == market_signals_count[market]
+                and not market_opt_attempted[market]
+                and any(
+                    c.token in validated_options and bool(validated_options[c.token])
+                    for c in option_contracts_by_market.get(market, [])
+                )
+            ):
+                m_state = "COMPLETED"
+                dq.status = "VERIFIED_ACTUAL"
+                dq.option_data_verified = True
+                m_msg = (
+                    f"Verified {len(validated_underlying[market])} 1m candles and real option bars; "
+                    f"{market_blocked_by_priority[market]} signal(s) skipped due to higher-priority open position."
+                )
             else:
                 m_state = "INCOMPLETE"
                 any_incomplete = True
