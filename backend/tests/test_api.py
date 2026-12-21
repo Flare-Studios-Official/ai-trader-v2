@@ -51,8 +51,27 @@ def test_api_contract_endpoints():
     assert s["forceCloseTimeIst"] == "15:20"
     assert s["realTradingEnabled"] is False
 
-    # Replay without Angel credentials honestly returns BLOCKED (never fakes COMPLETED)
-    replay = client.post("/api/v1/replay/start")
+    # Fail-closed auth: without API_ADMIN_TOKEN configured, mutating POST MUST return 503
+    replay_no_auth = client.post("/api/v1/replay/start")
+    assert replay_no_auth.status_code == 503
+    assert replay_no_auth.json()["code"] == "AUTH_NOT_CONFIGURED"
+
+    # With API_ADMIN_TOKEN configured: missing/wrong token -> 401; valid token -> 200 BLOCKED
+    auth_settings = Settings(
+        supabase_url="",
+        supabase_service_key="",
+        supabase_anon_key="",
+        angel_api_key="",
+        angel_client_code="",
+        angel_pin="",
+        angel_totp_secret="",
+        api_admin_token="test-secret-token-123",
+    )
+    auth_client = TestClient(create_app(auth_settings))
+    assert auth_client.post("/api/v1/auto-trade/disable").status_code == 401
+    assert auth_client.post("/api/v1/replay/start", headers={"X-Admin-Token": "wrong"}).status_code == 401
+
+    replay = auth_client.post("/api/v1/replay/start", headers={"X-Admin-Token": "test-secret-token-123"})
     assert replay.status_code == 200
     assert replay.json()["state"] == "BLOCKED"
 

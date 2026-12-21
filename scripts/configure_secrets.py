@@ -2,12 +2,13 @@
 """
 AI Trader V2 — Secure Terminal Credential Setup Wizard
 
-Collects backend-only credentials with visible terminal input, validates basic
-format without printing saved values, and writes them to backend/.env (which is
+Collects backend-only credentials with masked input (getpass), validates basic
+format without printing values, and writes them to backend/.env (which is
 gitignored). NEVER writes secrets to frontend .env files or Git-tracked files.
 """
 from __future__ import annotations
 
+import getpass
 from pathlib import Path
 from typing import List, Tuple
 
@@ -31,7 +32,7 @@ def main() -> None:
     print("=" * 72)
     print("AI Trader V2 — Secure Backend Credential Wizard")
     print("=" * 72)
-    print("Input is visible as you type/paste, and saved strictly to backend/.env")
+    print("Secret inputs are masked (getpass) and never echoed; saved strictly to backend/.env")
     print("(gitignored). Press Enter on any optional value to skip it.\n")
 
     print("Credential Inventory:")
@@ -43,9 +44,9 @@ def main() -> None:
     lines: List[str] = []
     skipped: List[str] = []
 
-    for name, desc, required, _, _is_secret in CREDENTIALS:
+    for name, desc, required, _, is_secret in CREDENTIALS:
         prompt = f"{name} ({'required' if required else 'optional, Enter to skip'}): "
-        val = input(prompt).strip()
+        val = (getpass.getpass(prompt) if is_secret else input(prompt)).strip()
         if not val:
             skipped.append(name)
             continue
