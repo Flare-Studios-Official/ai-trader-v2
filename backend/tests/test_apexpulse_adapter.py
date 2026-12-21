@@ -18,6 +18,7 @@ def make_1m_bars(count: int = 360, base: float = 24000.0, seed: int = 42) -> lis
     price = base
     bars: list[OHLCVBar] = []
     for i in range(count):
+        # Regime-switching drift to trigger real Supertrend flips
         regime = 1.0 if (i // 70) % 2 == 0 else -1.0
         step = regime * 3.5 + rng.uniform(-4.0, 4.0)
         o = price
@@ -26,7 +27,15 @@ def make_1m_bars(count: int = 360, base: float = 24000.0, seed: int = 42) -> lis
         lo = min(o, c) - rng.uniform(0.5, 3.0)
         ts = start + timedelta(minutes=i)
         bars.append(
-            OHLCVBar(int(ts.timestamp()), ts, Decimal(f"{o:.2f}"), Decimal(f"{h:.2f}"), Decimal(f"{lo:.2f}"), Decimal(f"{c:.2f}"), Decimal("0"))
+            OHLCVBar(
+                time=int(ts.timestamp()),
+                timestamp=ts,
+                open=Decimal(f"{o:.2f}"),
+                high=Decimal(f"{h:.2f}"),
+                low=Decimal(f"{lo:.2f}"),
+                close=Decimal(f"{c:.2f}"),
+                volume=Decimal("0"),
+            )
         )
         price = c
     return bars
@@ -53,9 +62,12 @@ def test_buy_maps_to_ce_sell_maps_to_pe_and_alternates():
     flips = [s for s in sigs if s.action in ("BUY", "SELL")]
     assert len(flips) >= 2
     for s in flips:
-        assert s.option_type == ("CE" if s.action == "BUY" else "PE")
+        if s.action == "BUY":
+            assert s.option_type == "CE"
+        else:
+            assert s.option_type == "PE"
         assert s.confirmed is True
-    for a, b in zip(flips, flips[1:]):
+    for a, b in zip(flips, flips[1:], strict=False):
         assert a.action != b.action
 
 
@@ -66,7 +78,8 @@ def test_forming_bar_does_not_mutate_state_or_fire_signal():
         adapter.process_bar(b, confirmed=True)
     snap_before = adapter.dump_state_b64()
     forming = adapter.process_bar(bars[80], confirmed=False)
-    assert forming.action == "HOLD" and forming.signal_status == "NONE"
+    assert forming.action == "HOLD"
+    assert forming.signal_status == "NONE"
     assert adapter.dump_state_b64() == snap_before
 
 
@@ -74,12 +87,15 @@ def test_state_serialization_restore_matches_continuous_run():
     bars = make_1m_bars(220, seed=9)
     full = ApexPulseAdapter("BANKNIFTY", account_mode="REPLAY")
     full_sigs = [(s.candle_epoch, s.action, s.trend_dir) for s in full.process_bars(bars)]
+
     part = ApexPulseAdapter("BANKNIFTY", account_mode="REPLAY")
     part_sigs = [(s.candle_epoch, s.action, s.trend_dir) for s in part.process_bars(bars[:110])]
     saved = part.dump_state_b64()
+
     resumed = ApexPulseAdapter("BANKNIFTY", account_mode="REPLAY")
     resumed.restore_state_b64(saved)
     resumed_sigs = [(s.candle_epoch, s.action, s.trend_dir) for s in resumed.process_bars(bars[110:])]
+
     assert part_sigs + resumed_sigs == full_sigs
 
 
@@ -95,8 +111,10 @@ def test_reconstruct_5m_and_15m_from_1m_candles():
     bars = make_1m_bars(30)
     b5 = reconstruct_higher_timeframe(bars, 5)
     b15 = reconstruct_higher_timeframe(bars, 15)
-    assert len(b5) == 6 and len(b15) == 2
-    assert b5[0].open == bars[0].open and b5[0].close == bars[4].close
+    assert len(b5) == 6
+    assert len(b15) == 2
+    assert b5[0].open == bars[0].open
+    assert b5[0].close == bars[4].close
     assert b5[0].high == max(x.high for x in bars[:5])
     assert b5[0].low == min(x.low for x in bars[:5])
     assert math.isfinite(float(b15[0].close))

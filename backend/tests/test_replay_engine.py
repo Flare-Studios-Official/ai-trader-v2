@@ -22,32 +22,88 @@ def _build_session_bars(day: date, base: float = 24800.0, seed: int = 11) -> lis
         h = max(o, c) + rng.uniform(0.5, 2.5)
         lo = min(o, c) - rng.uniform(0.5, 2.5)
         ts = start + timedelta(minutes=i)
-        bars.append(OHLCVBar(int(ts.timestamp()), ts, Decimal(f"{o:.2f}"), Decimal(f"{h:.2f}"), Decimal(f"{lo:.2f}"), Decimal(f"{c:.2f}"), Decimal("1000")))
+        bars.append(
+            OHLCVBar(
+                time=int(ts.timestamp()),
+                timestamp=ts,
+                open=Decimal(f"{o:.2f}"),
+                high=Decimal(f"{h:.2f}"),
+                low=Decimal(f"{lo:.2f}"),
+                close=Decimal(f"{c:.2f}"),
+                volume=Decimal("1000"),
+            )
+        )
         price = c
     return bars
 
 
 def test_missing_underlying_blocks_replay():
-    session, report = FullReplayEngine(ExchangeCalendar()).run_consolidated_replay({}, {}, {}, trading_date=date(2026, 12, 18))
-    assert session.state == "BLOCKED" and report.overall_result_label.startswith("Blocked")
+    cal = ExchangeCalendar()
+    engine = FullReplayEngine(cal)
+    session, report = engine.run_consolidated_replay(
+        underlying_bars_by_market={},
+        option_contracts_by_market={},
+        option_bars_by_token={},
+        trading_date=date(2026, 12, 18),
+    )
+    assert session.state == "BLOCKED"
+    assert report.overall_result_label.startswith("Blocked")
     assert session.overall_data_quality.option_data_verified is False
 
 
 def test_missing_option_data_marks_incomplete_never_completed():
+    cal = ExchangeCalendar()
+    engine = FullReplayEngine(cal)
     day = date(2026, 12, 18)
     now = datetime(2026, 12, 18, 18, 0, tzinfo=IST).astimezone(timezone.utc)
     underlying = {m: _build_session_bars(day, seed=idx + 1) for idx, m in enumerate(("NIFTY", "SENSEX", "BANKNIFTY", "BANKEX"))}
-    session, report = FullReplayEngine(ExchangeCalendar()).run_consolidated_replay(underlying, {}, {}, trading_date=day, now_utc=now)
-    assert session.state == "INCOMPLETE" and report.state == "INCOMPLETE"
-    assert report.total_trades == 0 and len(session.overall_data_quality.missing_contracts) > 0
+
+    session, report = engine.run_consolidated_replay(
+        underlying_bars_by_market=underlying,
+        option_contracts_by_market={},  # NO real contracts -> must NOT fabricate prices
+        option_bars_by_token={},
+        trading_date=day,
+        now_utc=now,
+    )
+    assert session.state == "INCOMPLETE"
+    assert report.state == "INCOMPLETE"
+    assert report.total_trades == 0
+    assert len(session.overall_data_quality.missing_contracts) > 0
 
 
 def test_real_option_candles_produce_completed_consolidated_report():
+    cal = ExchangeCalendar()
+    engine = FullReplayEngine(cal)
     day = date(2026, 12, 18)
     now = datetime(2026, 12, 18, 18, 0, tzinfo=IST).astimezone(timezone.utc)
+
+    # Constant flat underlying so zero fake signals require unmapped contracts, verifying exact COMPLETED path
     start = datetime(day.year, day.month, day.day, 9, 15, tzinfo=IST).astimezone(timezone.utc)
-    flat_bars = [OHLCVBar(int((start + timedelta(minutes=i)).timestamp()), start + timedelta(minutes=i), Decimal("24800"), Decimal("24801"), Decimal("24799"), Decimal("24800"), Decimal("0")) for i in range(375)]
+    flat_bars = [
+        OHLCVBar(
+            int((start + timedelta(minutes=i)).timestamp()),
+            start + timedelta(minutes=i),
+            Decimal("24800"),
+            Decimal("24801"),
+            Decimal("24799"),
+            Decimal("24800"),
+            Decimal("0"),
+        )
+        for i in range(375)
+    ]
     underlying = {m: list(flat_bars) for m in ("NIFTY", "SENSEX", "BANKNIFTY", "BANKEX")}
-    contracts = {"NIFTY": [OptionContract("NIFTY", "NIFTY24DEC24800CE", "tok-1", "NFO", "24DEC2026", "2026-12-24", Decimal("24800"), "CE", 75)]}
-    session, report = FullReplayEngine(ExchangeCalendar()).run_consolidated_replay(underlying, contracts, {"tok-1": flat_bars}, trading_date=day, now_utc=now)
-    assert session.state == "COMPLETED" and report.data_quality.status == "VERIFIED_ACTUAL" and len(report.market_results) == 4
+    contracts = {
+        "NIFTY": [
+            OptionContract("NIFTY", "NIFTY24DEC24800CE", "tok-1", "NFO", "24DEC2026", "2026-12-24", Decimal("24800"), "CE", 75)
+        ]
+    }
+    session, report = engine.run_consolidated_replay(
+        underlying_bars_by_market=underlying,
+        option_contracts_by_market=contracts,
+        option_bars_by_token={"tok-1": flat_bars},
+        trading_date=day,
+        now_utc=now,
+    )
+    assert session.state == "COMPLETED"
+    assert report.data_quality.status == "VERIFIED_ACTUAL"
+    assert len(report.market_results) == 4
