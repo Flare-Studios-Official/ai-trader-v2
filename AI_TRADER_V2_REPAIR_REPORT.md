@@ -1,96 +1,107 @@
-# AI Trader V2 — Audit, Repair & Profitability Engineering Report
+# AI Trader V2 — Audit, Repair, Integration & Replay Validation Report
 
-## 1. Repository, Branch & Commit History
-- **Repository:** `Flare-Studios-Official/ai-trader-v2`
-- **Branch:** `main`
-- **Baseline audited:** `874df9ee5fb07464240cdc07e9f7dcbf60a81dd8`
-- **Pushed commits in this repair series:**
-  - `a530e6c157b557353fc8505974e2aba7938bdba1` — Section 19 modules (`metrics.py`, `diagnostics.py`, `sensitivity.py`), new regression tests (`test_engine_reversal.py`, `test_metrics_and_diagnostics.py`), and `AI_TRADER_V2_REPAIR_REPORT.md`.
-  - `32bc2f2f7c615863f3855562aae7a2fb9826f19b` — `backend/app/market_data/aggregator.py`, `backend/worker.py`, `backend/app/trading/engine.py`.
-  - `2f803db87137a7ceccb3754cecbddc7e204752b5` — Updated regression tests (`test_aggregator_and_repo.py`, `test_api.py`, `test_replay_engine.py`).
-  - `f4a0dc42aafaed663648f528f46c98a2812f8643` — Fail-closed `backend/app/database/repository.py`.
-  - `e2206a7fb7fbe444fca042f67d82c762934bb358` — Lookahead-free `backend/app/replay/engine.py`.
-  - *(Final commit in this turn adds the updated report reflecting the `replay_sessions` HTTP 400 schema fix, `angel_one.py` rate-limiter hardening, and `client.ts` explicit disconnected errors.)*
-- **ApexPulse V13 integrity:** UNMODIFIED — SHA-256 verified `(True, BBD306B0D8ABD3E29E5AD1AB06F97E2EAEBA5021C63FAFAA3BC6B528520C80A9)`.
-- **Non-negotiable rules preserved:** `BUY -> CE`, `SELL -> PE`, `HOLD -> no entry`, max 1 open `LIVE_PAPER` position system-wide, priority `NIFTY > SENSEX > BANKNIFTY > BANKEX`, ₹30,000 starting capital / ₹5,000 reserve, whole lots / no borrowing, 15:20 IST force-close, isolated `LIVE_PAPER` / `REPLAY` accounts, locked **7-second** scheduler, zero synthetic option prices, zero real-money trading.
+## 1. Controlled GitHub Synchronization (`Flare-Studios-Official/ai-trader-v2`, branch `main`)
+Every pending file was pushed in small sequential batches and verified **byte-for-byte** via `github-mcp-server:get_file_contents` against local disk:
 
----
-
-## 2. Finding-by-Finding Audit & Integration Status
-
-| Area / ID | Status | Evidence / File(s) |
+| Batch | Commit SHA | Verified Files (Exact Byte Match) |
 |---|---|---|
-| **P0-1 / P0-2 (Auto Trade single source of truth)** | **VERIFIED** | `account_settings` (`id=1`) in `repository.py`; API persists `enable`/`disable` and returns `ok=False` on DB error. |
-| **P0-3 (Close original OPEN row by ID)** | **VERIFIED** | `persist_closed_trade(..., position_id=...)` verified by `test_supabase_repository_restart_hydration_roundtrip`. |
-| **P0-4 (Fail-closed hydration guard)** | **VERIFIED** | `persist_account` raises `RuntimeError` if un-hydrated; `worker.py` exits with `SystemExit(1) from exc`. |
-| **P0-5 (Open option token WS resubscribe)** | **PARTIAL** | Code in `worker.py` subscribes hydrated open option token on WS start; live WS restart awaits persistent host. |
-| **P0-6 (Admin auth fail-closed)** | **VERIFIED** | `verify_admin_token`: `503` when `API_ADMIN_TOKEN` unset, `401` on invalid token (`secrets.compare_digest`). No secrets in frontend. |
-| **P0-7 (API reads from Supabase)** | **VERIFIED** | `_hydrate_read_state()` in `routes.py`; isolated test runtime verifies DB-vs-memory behavior. |
-| **P1-1 / P1-2 / P1-3 / P1-10 / P1-19 (Replay engine)** | **VERIFIED** | Next-bar-open fill (`max_gap=120s`), 10-day warmup, adapter advance during force-close, option warnings preserved, `REVERSAL_EXIT_UNPRICED`. |
-| **P1-11 (Live `replay_sessions` persistence)** | **FIXED & VERIFIED (unit)** | **Caught real HTTP 400 against Supabase V2!** `persist_replay_session()` previously sent nonexistent columns `overall_data_quality` / `checkpoints` and omitted `NOT NULL` columns `strategy_version` / `data_quality_status`. Fixed in `repository.py` (`on_conflict="session_key"`) and verified against `information_schema.columns` + `test_persist_replay_session_matches_supabase_schema`. |
-| **P1-20 (Frontend disconnected state honesty)** | **VERIFIED** | `DisconnectedApiProvider` in `src/lib/api/client.ts` now throws explicit `createBackendUnavailableError(...)` instead of returning empty `[]`/`null` for positions, trades, transactions, and replay endpoints. `npm.cmd run build` passes (`BUILD_EXIT=0`). |
-| **Angel One Historical Rate Limiter** | **HARDENED / BLOCKED** | Increased `min_interval_seconds` in `angel_one.py` from `0.45s → 1.1s` (historical) and `0.25s → 0.5s` (quotes). |
-| **NIFTY & SENSEX Live Replay (`2026-12-22`)** | **BLOCKED (Provider Rate Limit)** | Angel One returned `HTTP 403: Access denied because of exceeding access rate` / `Too many requests` during post-close window (`15:46–15:52 IST`). Zero synthetic prices used. |
-| **Persistent 7s Python Worker** | **NOT DEPLOYED** | `engine_heartbeats = 0` in Supabase V2. Code complete and locked at 7s; blocked on ₹0/month persistent Python hosting. |
+| Prior | `a530e6c157b557353fc8505974e2aba7938bdba1` | `metrics.py`, `diagnostics.py`, `sensitivity.py`, `test_engine_reversal.py`, `test_metrics_and_diagnostics.py`, initial report |
+| Prior | `32bc2f2f7c615863f3855562aae7a2fb9826f19b` | `aggregator.py`, `worker.py`, `trading/engine.py` |
+| Prior | `2f803db87137a7ceccb3754cecbddc7e204752b5` | `test_aggregator_and_repo.py` (v1), `test_api.py`, `test_replay_engine.py` |
+| Prior | `f4a0dc42aafaed663648f528f46c98a2812f8643` | `repository.py` (v1) |
+| Prior | `e2206a7fb7fbe444fca042f67d82c762934bb358` | `replay/engine.py` |
+| **Batch C** | `7329c9700444838f1cda84b59edb4e1b6b53121e` | `.gitignore` (437 B), `.github/workflows/deploy-pages.yml` (1,275 B), `src/lib/api/client.ts` (13,439 B) — **VERIFIED** |
+| **Batch B** | `2cd3641cb42ad078c64129d58547e31a52538a87` | `backend/app/database/repository.py` (21,007 B), `backend/tests/test_aggregator_and_repo.py` (12,387 B) — **VERIFIED** |
+| **Batch A** | `8ccbccefe0e1339cef4bd302cc777ea60fb3b47e` | `backend/app/market_data/angel_one.py` (30,517 B), `backend/tests/test_angel_rate_limiter.py` (3,059 B) — **VERIFIED** |
+| **Batch D** | `0b3e8a1ffe7009256a772ce9abe2bd818954f277` | `backend/app/api/routes.py` (46,366 B) — **VERIFIED** |
+
+- **ApexPulse V13 integrity:** UNMODIFIED — SHA-256 `(True, BBD306B0D8ABD3E29E5AD1AB06F97E2EAEBA5021C63FAFAA3BC6B528520C80A9)`.
+- **Secrets check:** Zero `.env` files, API keys, service-role keys, PINs, TOTP secrets, or admin tokens committed to GitHub or frontend code.
 
 ---
 
-## 3. Supabase V2 Live Verification (`xuuqwhgckjjzuxfhqtlu`)
-Queried live via Supabase MCP (`execute_sql`):
-- `paper_accounts`: **2** (`LIVE_PAPER`, `REPLAY` — both isolated and untouched at `₹30,000` / `₹5,000` reserve)
-- `account_settings`: **1** (`scheduler_interval_seconds=7`)
-- `positions`: **0**
-- `transactions`: **0**
-- `strategy_signals`: **0**
-- `replay_sessions`: **0**
-- `engine_heartbeats`: **0**
-- **`LIVE_PAPER_ISOLATED = True`** confirmed before and after every replay attempt.
+## 2. Website / Backend Disconnection — Exact Root Cause
+**Status: BLOCKED (No V2 Backend Deployment URL Configured)**
+
+1. **Vercel check (`list_projects`):** Only the **old** `ai-trader` project (`prj_d68VYjACunJ5ihMLPvnv3YB1hZ88`) exists — **`ai-trader-v2` has NOT been deployed to Vercel or Render yet.**
+2. **GitHub Pages workflow (`.github/workflows/deploy-pages.yml`):** Previously built `dist/` without `VITE_API_BASE_URL` or `VITE_WS_URL`. **Fixed** to forward public GitHub Actions repository variables (`vars.VITE_API_BASE_URL`, `vars.VITE_WS_URL`).
+3. **Local environment:** No root `.env.local` exists, so `import.meta.env.VITE_API_BASE_URL` is `""`, intentionally selecting `DisconnectedApiProvider` rather than faking a connection.
+4. **Frontend honesty fix (`src/lib/api/client.ts`):** `DisconnectedApiProvider` now throws `createBackendUnavailableError(...)` on position, trade, transaction, and replay reads instead of silently returning `[]` / `null`.
+5. **To connect the website once backend is deployed:**
+   - Deploy the backend (`render.yaml` or Vercel Python project for `api/index.py`) with server-only env vars (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `ANGEL_*`, `API_ADMIN_TOKEN`, `CORS_ORIGINS=https://flare-studios-official.github.io,http://localhost:5173`).
+   - Set GitHub repository variable `VITE_API_BASE_URL` (public HTTPS URL only — zero secrets!) and re-run `deploy-pages.yml`.
 
 ---
 
-## 4. NIFTY & SENSEX Historical Replay Results (`2026-12-22`)
-- **Calendar Check:** `NOW_IST = 2026-12-22T15:46–15:51+05:30` (Tuesday, post-15:30 IST close) → `LATEST_COMPLETED_DAY = 2026-12-22`.
-- **NIFTY (`2026-12-22`):** **BLOCKED** — Angel One returned `HTTP 403: Access denied because of exceeding access rate` / `Too many requests`. No trades manufactured.
-- **SENSEX (`2026-12-22`):** **PARTIAL / BLOCKED** — Second run fetched real SENSEX data from Angel One and exposed the real Supabase `HTTP 400` on `replay_sessions?on_conflict=id`, which is now **fixed and unit-tested** (`42/42`). Re-run immediately hit Angel One `Too many requests`. No trades manufactured.
-- **Prior Audited Reference (`2026-12-21` NIFTY):** Cold-start V0 produced 11 trades (4W/7L), Gross `₹-9,751.95`, Charges `₹823.19`, Net `₹-10,575.14`, Max DD `₹-10,813.26`. Warmed-up Python (**2,632 prior 1m bars**) matched the TradingView screenshot at `09:15 SELL`, `09:31 BUY`, `09:38 SELL`, and `10:00 SELL Q:54`.
-- **BANKEX (`2026-12-21`, `exp=2026-12-31`):** 5/9 near-ATM contracts returned `EMPTY_0_BARS`, 4/9 had only 1–35 bars out of 375.
+## 3. Angel One SmartAPI Rate Limiting — Findings & Upgrade
+**Status: VERIFIED (Live Tested Against SmartAPI)**
+
+Official documented per-account SmartAPI limits implemented in `AngelOneRateCoordinator` (`backend/app/market_data/angel_one.py`):
+| Endpoint | Per Second | Per Minute | Per Hour |
+|---|---|---|---|
+| `loginByPassword` (`auth`) | 1 | 30 | 1,000 |
+| `market/v1/quote` (bulk ≤50 tokens) | 10 | 500 | 5,000 |
+| `historical/v1/getCandleData` (`historical`) | 3 | 120 (safe ceiling; docs 120–180) | 5,000 |
+
+Upgrades implemented:
+- Centralized sliding-window limiter enforcing 1s / 60s / 3600s caps across `auth`, `quote`, and `historical`.
+- Shared cooldown gate (`_global_pause_until`) triggered on HTTP `403`/`429`/`AB1021` so concurrent callers cannot storm Angel One.
+- Respects `Retry-After` headers when present; capped exponential backoff with jitter otherwise (max 3 attempts).
+- In-flight single-flight deduplication (`_hist_inflight`) preventing duplicate concurrent requests.
+- Disk + memory caching for completed historical windows (`backend/.cache/angel_one/hist/`, never caching forming candles) and `OpenAPIScripMaster.json` (12h TTL). Ignored via `.gitignore`.
+- Telemetry counters (`requests_sent`, `cache_hits`, `dedup_hits`, `rate_limit_hits`, `retries`, `cooldown_remaining_s`).
+
+**Live replay telemetry (`2026-12-22`):**
+`requests_sent: {'auth': 1, 'quote': 0, 'historical': 42}`, `rate_limit_hits: 16`, `retries: 16`, **`0` failed contracts!**
 
 ---
 
-## 5. Verification & Test Results
-- **Backend pytest:** `python -m pytest -v` → **`42 passed, 0 failed, 1 warning in 4.34s`** (`PYTEST_EXIT=0`).
-- **Frontend build:** `npm.cmd run build` (`tsc -b && vite build`) → **`BUILD_EXIT=0`** (bundle compiled cleanly).
-- **Ruff & compile:** Previously verified `All checks passed!` (`RUFF_EXIT=0`) and `py_compile` (`COMPILE_EXIT=0`).
-- **ApexPulse V13 SHA-256:** `(True, 'BBD306B0D8ABD3E29E5AD1AB06F97E2EAEBA5021C63FAFAA3BC6B528520C80A9')`.
+## 4. Actual Historical Replay Results — `2026-12-22` (VERIFIED & PERSISTED)
+- **Exchange Calendar:** `NOW_IST = 2026-12-22T16:03:04+05:30` (Tuesday, post-15:30 IST close) → `LATEST_COMPLETED_DAY = 2026-12-22`.
+- **Execution Mode:** Exact unmodified ApexPulse V13 Python brain (`htf_mode="tv_historical"`), **2,256 prior 1m warmup candles** (10 calendar days), **no-lookahead next-bar-open fills** (`fill_on_next_bar=True`, `max_gap=120s`, `slippage=10 bps`), fee schedule `IN_OPT_2025_V1`, **zero synthetic option prices**.
+
+| Market | Expiry / DTE | Underlying Bars | Warmup Bars | Option Coverage | Signals | Trades (W/L) | Gross P&L | Charges | Net P&L | Ending Capital | Max Drawdown |
+|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| **NIFTY** | `2026-12-22` (0-DTE) | 375/375 | 2,256 | **10/10 (100.0%)** | 17 | 16 (2W/14L) | ₹-23,795.20 | ₹1,065.98 | **₹-24,861.18** | ₹5,138.82 | ₹-34,786.43 |
+| **SENSEX** | `2026-12-24` (2-DTE) | 376/375 | 2,256 | **12/12 (100.27%)** | 21 | 21 (6W/15L) | ₹-8,416.00 | ₹1,559.67 | **₹-9,975.67** | ₹20,024.33 | ₹-12,739.06 |
+
+- **NIFTY skipped signal recorded:** `ENTRY_SKIPPED:NIFTY22DEC2625350CE:INSUFFICIENT_AVAILABLE_CAPITAL` (balance protected above ₹5,000 reserve!).
+- **Key forensic observation (no strategy change applied):** On NIFTY 0-DTE (`2026-12-22`), `trd-4fdd23379117` (`11:06→12:50`, `25450PE`) gained `+₹25,665.49`, dynamically compounding position sizing to **16–17 lots (`1,040–1,105 qty`)** into afternoon chop (`12:50→13:19`), losing `-₹7,389.61` and `-₹12,433.98`.
 
 ---
 
-## 6. Discovered Errors, Root Causes & Fixes
-1. **Supabase `replay_sessions` HTTP 400 (Real Integration Bug):**
-   - *Root cause:* `repository.py:persist_replay_session()` sent nonexistent JSON keys (`overall_data_quality`, `checkpoints`), omitted `NOT NULL` columns (`strategy_version`, `data_quality_status`), and used `on_conflict="id"` instead of the unique constraint `session_key`.
-   - *Fix:* Mapped payload to exact PostgreSQL columns, added optional `report` parameter for `winning_trades`, `losing_trades`, `gross_pnl`, `total_charges`, `starting_capital`, `ending_capital`, `max_drawdown`, and `execution_assumptions`, switched to `on_conflict="session_key"`.
-   - *Regression test:* `test_persist_replay_session_matches_supabase_schema` in `backend/tests/test_aggregator_and_repo.py`.
-2. **Angel One Historical Rate Limit (`HTTP 403`):**
-   - *Root cause:* `min_interval_seconds=0.45` was too aggressive for sequential 10-day warmup + option fetches after market close.
-   - *Fix:* Hardened `backend/app/market_data/angel_one.py` to `1.1s` historical / `0.5s` quote spacing.
-3. **Frontend Silent Empty States When Disconnected:**
-   - *Root cause:* `DisconnectedApiProvider` returned `[]` / `null` for positions, trades, transactions, and replay endpoints.
-   - *Fix:* Updated `src/lib/api/client.ts` to throw `createBackendUnavailableError(...)` explicitly.
+## 5. Live Supabase V2 Persistence & Isolation (`xuuqwhgckjjzuxfhqtlu`)
+**Status: VERIFIED (Exact Paisa-for-Paisa Match)**
+- `replay_sessions`:
+  - `REPLAY:2026-12-22:apexpulse-v13.1m:NIFTY`: 16 trades (`2W/14L`), gross `-23795.20`, charges `1065.98`, net `-24861.18`, ending `5138.82`.
+  - `REPLAY:2026-12-22:apexpulse-v13.1m:SENSEX`: 21 trades (`6W/15L`), gross `-8416.00`, charges `1559.67`, net `-9975.67`, ending `20024.33`.
+  - *(Note: session-level `state` is `INCOMPLETE` strictly because each single-market run omitted the other 3 markets; inside each market itself, `market_state = COMPLETED` and `data_quality = VERIFIED_ACTUAL`.)*
+- `positions` (SQL `SUM` reconciliation):
+  - `REPLAY | NIFTY | CLOSED`: **16 rows**, gross `-23795.20`, charges `1065.98`, net `-24861.18`.
+  - `REPLAY | SENSEX | CLOSED`: **21 rows**, gross `-8416.00`, charges `1559.67`, net `-9975.67`.
+- `paper_accounts` isolation proof:
+  - `LIVE_PAPER`: **₹30,000.00 balance**, ₹5,000.00 reserve, `realized_pnl = 0.00`, `total_trades = 0` — **100% untouched!**
+- `engine_heartbeats`: **0** (persistent 7-second worker not deployed).
 
 ---
 
-## 7. Remaining Blockers & Next Steps
-1. Re-run `run_nifty_sensex_replay.py` once Angel One's historical API cooldown clears (e.g., off-peak window) to populate verified `2026-12-22` NIFTY & SENSEX rows in Supabase `replay_sessions` (no code changes needed — schema fix is already done).
-2. Push local `backend/app/api/routes.py` (1,036 lines, locally verified `42/42`) once desired so GitHub HEAD matches 100% of local `routes.py` edits (`auto_trade` persistence, `_hydrate_read_state`, 10-day warmup, `today_pnl`).
-3. Configure `VITE_API_BASE_URL` (pointing to the deployed backend) and `API_ADMIN_TOKEN` (server-side only — never in frontend).
-4. Deploy `backend/worker.py` on a persistent host capable of running the locked 7-second loop with fresh heartbeats.
-5. Collect 20–40 sessions of real underlying + option 1m candles before evaluating statistical profitability.
+## 6. Verification & Test Suite Results
+- **Backend pytest:** `python -m pytest -v` → **`46 passed, 0 failed, 1 warning in 2.77s`** (`EXIT=0`)
+- **Backend Ruff:** `python -m ruff check --select E,F,B --ignore E501,B008 app tests scripts main.py worker.py` → **`All checks passed!`** (`EXIT=0`)
+- **Python compile:** `python -m py_compile main.py worker.py ..\api\index.py ..\scripts\configure_secrets.py` → **`EXIT=0`**
+- **Frontend unit tests:** `npm.cmd run test` → **`7 passed (2 files)`** (`EXIT=0`)
+- **Frontend build:** `npm.cmd run build` → **`EXIT=0`**
 
 ---
 
-## Final Readiness Status
-- **ENGINEERING: PARTIAL** (All code fixes + `42/42` pytest + `npm.cmd run build` pass; `routes.py` pending final sync; persistent worker not deployed)
-- **PAPER LEDGER: PASS** (Fail-closed hydration, `position_id` closes, batch transactions, NaN sanitization, exact `replay_sessions` schema fix, `LIVE_PAPER_ISOLATED = True`)
-- **REPLAY ACCURACY: PARTIAL** (No-lookahead next-bar-open fills, 10-day warmup, `REVERSAL_EXIT_UNPRICED`, fixed DB persistence; live `2026-12-22` NIFTY/SENSEX run blocked by Angel One `HTTP 403` rate limit)
-- **PROFITABILITY: NOT DEMONSTRATED** (Harness ready; requires 20–40 out-of-sample sessions)
-- **SEVEN-SECOND WORKER: NOT DEPLOYED** (`engine_heartbeats = 0`; blocked on ₹0/month persistent Python hosting)
+## 7. Remaining Blockers & Honest Status
+- **GITHUB SYNC: VERIFIED** — All local repairs synced across 4 controlled batches (`7329c970`, `2cd3641c`, `8ccbccef`, `0b3e8a1f`) and byte-for-byte verified on `main`.
+- **WEBSITE ↔ BACKEND CONNECTION: BLOCKED** — V2 backend is not deployed yet and `VITE_API_BASE_URL` is unset (only old `ai-trader` exists on Vercel).
+- **ANGEL ONE RATE LIMITER: VERIFIED** — Centralized sliding-window coordinator + disk cache recovered 16/16 HTTP 403s cleanly with 0 lost contracts.
+- **NIFTY & SENSEX REPLAY (`2026-12-22`): VERIFIED** — 100% actual option candle coverage, zero synthetic prices, exact Supabase reconciliation, `LIVE_PAPER_ISOLATED = True`.
+- **BANKEX DATA: BLOCKED** — Angel One returned 5/9 empty and 4/9 sparse contracts on `2026-12-21`.
+- **ENGINEERING: PARTIAL** (All code/tests/replays verified; awaiting V2 backend deployment + `VITE_API_BASE_URL` + persistent worker host)
+- **PAPER LEDGER: PASS**
+- **REPLAY ACCURACY: PASS (NIFTY/SENSEX) / BLOCKED (BANKEX)**
+- **PROFITABILITY: NOT DEMONSTRATED** (Requires 20–40 out-of-sample sessions; 0-DTE/compounding risk observed honestly)
+- **SEVEN-SECOND WORKER: NOT DEPLOYED** (`engine_heartbeats = 0`; ₹0/month free-tier limitation)
