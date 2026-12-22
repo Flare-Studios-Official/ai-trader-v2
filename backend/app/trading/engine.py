@@ -6,11 +6,17 @@ from decimal import Decimal
 from typing import Dict, List, Optional
 
 from app.calendar.exchange_calendar import IST, MARKET_OPTION_EXCHANGE, ExchangeCalendar
-from app.config import PRIORITY_ORDER
+from app.config import (
+    PRIMARY_STRATEGY_ID,
+    PRIMARY_STRATEGY_TIMEFRAME,
+    PRIMARY_STRATEGY_VERSION,
+    PRIORITY_ORDER,
+)
 from app.instruments.resolver import select_near_atm_option_contract
 from app.market_data.models import OHLCVBar, OptionContract
 from app.paper_broker.broker import PaperBroker
 from app.strategy.adapter import ApexPulseAdapter, StrategySignal
+from app.strategy.donchian import Donchian10x15mBrain
 from app.trading.auto_trade import AutoTradeManager
 
 logger = logging.getLogger(__name__)
@@ -34,15 +40,27 @@ class LivePaperTradingEngine:
         broker: PaperBroker,
         auto_trade: AutoTradeManager,
         entry_cutoff_seconds: int = 0,
+        strategy_id: str = PRIMARY_STRATEGY_ID,
     ) -> None:
         self.calendar = calendar
         self.broker = broker
         self.auto_trade = auto_trade
         self.entry_cutoff_seconds = entry_cutoff_seconds
-        self.adapters: Dict[str, ApexPulseAdapter] = {
-            m: ApexPulseAdapter(market=m, account_mode="LIVE_PAPER", htf_mode="realtime")
-            for m in PRIORITY_ORDER
-        }
+        self.strategy_id = strategy_id
+        if strategy_id == "DONCHIAN_10_15M":
+            self.strategy_version = PRIMARY_STRATEGY_VERSION
+            self.strategy_timeframe = PRIMARY_STRATEGY_TIMEFRAME
+            self.adapters: Dict[str, object] = {
+                m: Donchian10x15mBrain(market=m, account_mode="LIVE_PAPER")
+                for m in PRIORITY_ORDER
+            }
+        else:
+            self.strategy_version = "apexpulse-v13.1m"
+            self.strategy_timeframe = "1m"
+            self.adapters = {
+                m: ApexPulseAdapter(market=m, account_mode="LIVE_PAPER", htf_mode="realtime")
+                for m in PRIORITY_ORDER
+            }
         self.last_processed_candle: Dict[str, int] = {}
         self.last_signals: Dict[str, StrategySignal] = {}
         self.decision_log: List[Dict[str, object]] = []
