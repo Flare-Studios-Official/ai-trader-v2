@@ -144,6 +144,16 @@ def _auto_trade_to_schema(rt: AppRuntime) -> AutoTradeStatusSchema:
 
 def _account_to_schema(rt: AppRuntime, mode: AccountMode) -> AccountSummarySchema:
     a = rt.broker.get_account(mode)
+    today_ist = datetime.now(timezone.utc).astimezone(IST).date().isoformat()
+    today_realized = Decimal("0.00")
+    for t in a.trades:
+        ref_ts = t.exit_time or t.entry_time
+        try:
+            t_date = datetime.fromisoformat(ref_ts.replace("Z", "+00:00")).astimezone(IST).date().isoformat()
+        except ValueError:
+            t_date = ""
+        if t_date == today_ist:
+            today_realized += t.net_pnl
     return AccountSummarySchema(
         account_mode=mode,
         starting_capital=fmt_dec(a.starting_capital) or "30000.00",
@@ -152,7 +162,7 @@ def _account_to_schema(rt: AppRuntime, mode: AccountMode) -> AccountSummarySchem
         reserved_capital=fmt_dec(a.reserved_capital) or "5000.00",
         realized_pnl=fmt_dec(a.realized_pnl) or "0.00",
         unrealized_pnl=fmt_dec(a.unrealized_pnl) or "0.00",
-        today_pnl=fmt_dec(a.realized_pnl + a.unrealized_pnl) or "0.00",
+        today_pnl=fmt_dec(today_realized + a.unrealized_pnl) or "0.00",
         total_charges=fmt_dec(a.total_charges) or "0.00",
         winning_trades=a.winning_trades,
         losing_trades=a.losing_trades,
@@ -160,6 +170,17 @@ def _account_to_schema(rt: AppRuntime, mode: AccountMode) -> AccountSummarySchem
         win_rate_percent=fmt_dec(a.win_rate_percent),
         updated_at=a.updated_at,
     )
+
+
+async def _hydrate_read_state(rt: AppRuntime) -> None:
+    """Refresh API in-memory view from Supabase when configured (P0-7)."""
+    if not rt.repo.enabled:
+        return
+    try:
+        await rt.repo.hydrate_broker(rt.broker)
+        await rt.repo.hydrate_auto_trade_state(rt.auto_trade)
+    except Exception as exc:
+        logger.warning("API read-hydration from Supabase failed (serving last-known state): %s", exc)
 
 
 def _pos_to_schema(pos: Any) -> Optional[PositionSchema]:
@@ -363,7 +384,7 @@ def build_router() -> APIRouter:
             scheduler_status=scheduler_status,  # type: ignore[arg-type]
             replay_engine_status="HEALTHY" if ok_hash else "DEGRADED",
             scheduler_interval_seconds=LOCKED_SCHEDULER_INTERVAL_SECONDS,
-            last_scheduler_run_at=hb_ts.isoformat() if hb_ts else None,
+            last_scheduler_run_at=rt.worker_last_heartbeat.isoformat() if rt.worker_last_heartbeat else None,
             last_data_sync_at=rt.angel.last_success_at.isoformat() if rt.angel.last_success_at else None,
             latest_error=rt.angel.last_error,
             latest_warning=(
@@ -476,6 +497,7 @@ def build_router() -> APIRouter:
         account_mode: AccountMode = Query(default="LIVE_PAPER", alias="accountMode"),
         rt: AppRuntime = Depends(get_runtime),
     ):
+        await _hydrate_read_state(rt)
         health_full = await _build_health(rt)
         nifty_sess = rt.calendar.get_session("NIFTY")
         return DashboardSnapshotSchema(
@@ -524,6 +546,7 @@ def build_router() -> APIRouter:
         account_mode: AccountMode = Query(default="LIVE_PAPER", alias="accountMode"),
         rt: AppRuntime = Depends(get_runtime),
     ):
+        await _hydrate_read_state(rt)
         return _account_to_schema(rt, account_mode)
 
     @router.get("/markets", response_model=List[MarketSnapshotSchema])
@@ -617,6 +640,7 @@ def build_router() -> APIRouter:
         account_mode: AccountMode = Query(default="LIVE_PAPER", alias="accountMode"),
         rt: AppRuntime = Depends(get_runtime),
     ):
+        await _hydrate_read_state(rt)
         return _pos_to_schema(rt.broker.get_account(account_mode).open_position)
 
     @router.get("/trades", response_model=List[TradeSchema])
@@ -629,6 +653,7 @@ def build_router() -> APIRouter:
         date_to: Optional[str] = Query(default=None, alias="dateTo"),
         rt: AppRuntime = Depends(get_runtime),
     ):
+        await _hydrate_read_state(rt)
         modes = [account_mode] if account_mode else ["LIVE_PAPER", "REPLAY"]
         rows = []
         for mode in modes:
@@ -654,6 +679,7 @@ def build_router() -> APIRouter:
         account_mode: AccountMode = Query(default="LIVE_PAPER", alias="accountMode"),
         rt: AppRuntime = Depends(get_runtime),
     ):
+        await _hydrate_read_state(rt)
         return [
             TransactionSchema(
                 id=txn.id,
@@ -675,6 +701,7 @@ def build_router() -> APIRouter:
         range_key: str = Query(default="30D", alias="range"),
         rt: AppRuntime = Depends(get_runtime),
     ):
+        await _hydrate_read_state(rt)
         acct = rt.broker.get_account(account_mode)
         resolved_range = range_key if range_key in ("7D", "30D", "90D", "ALL") else "30D"
         cutoff_date: Optional[str] = None
@@ -784,6 +811,7 @@ def build_router() -> APIRouter:
 
     @router.get("/auto-trade/status", response_model=AutoTradeStatusSchema)
     async def auto_trade_status(rt: AppRuntime = Depends(get_runtime)):
+        await _hydrate_read_state(rt)
         return _auto_trade_to_schema(rt)
 
     @router.post(
@@ -800,6 +828,16 @@ def build_router() -> APIRouter:
             selected_market=payload.selected_market,
             selected_markets=payload.selected_markets,
         )
+        if ok and rt.repo.enabled:
+            try:
+                await rt.repo.persist_auto_trade_state(rt.auto_trade.state)
+            except Exception as exc:
+                logger.error("Failed to persist Auto Trade enable state: %s", exc)
+                return AutoTradeActionResponseSchema(
+                    ok=False,
+                    status=_auto_trade_to_schema(rt),
+                    message=f"Auto Trade persistence failed: {exc}",
+                )
         return AutoTradeActionResponseSchema(
             ok=ok,
             status=_auto_trade_to_schema(rt),
@@ -814,6 +852,16 @@ def build_router() -> APIRouter:
     async def auto_trade_disable(rt: AppRuntime = Depends(get_runtime)):
         has_open = rt.broker.get_account("LIVE_PAPER").open_position is not None
         ok, msg, _ = rt.auto_trade.disable(has_open_position=has_open)
+        if ok and rt.repo.enabled:
+            try:
+                await rt.repo.persist_auto_trade_state(rt.auto_trade.state)
+            except Exception as exc:
+                logger.error("Failed to persist Auto Trade disable state: %s", exc)
+                return AutoTradeActionResponseSchema(
+                    ok=False,
+                    status=_auto_trade_to_schema(rt),
+                    message=f"Auto Trade persistence failed: {exc}",
+                )
         return AutoTradeActionResponseSchema(
             ok=ok,
             status=_auto_trade_to_schema(rt),
@@ -823,13 +871,28 @@ def build_router() -> APIRouter:
     async def _run_replay(rt: AppRuntime) -> ReplaySessionSchema:
         target_day = rt.calendar.latest_completed_trading_day()
         open_utc, _, close_utc = rt.calendar.session_bounds_utc(target_day)
+        warmup_from_utc = open_utc - timedelta(days=10)
+        warmup_to_utc = open_utc - timedelta(minutes=1)
         u_bars: Dict[str, List[Any]] = {}
+        warmup_bars_by_mkt: Dict[str, List[Any]] = {}
         p_errors: Dict[str, List[str]] = {}
         contracts_by_mkt: Dict[str, List[Any]] = {}
         opt_bars_by_token: Dict[str, List[Any]] = {}
 
         if rt.settings.angel_configured:
             for market in PRIORITY_ORDER:
+                try:
+                    warmup_bars = await rt.angel.get_historical_1m_candles(
+                        exchange=MARKET_EXCHANGE[market],
+                        token=MARKET_INDEX_TOKENS[market],
+                        from_dt_utc=warmup_from_utc,
+                        to_dt_utc=warmup_to_utc,
+                    )
+                    warmup_bars_by_mkt[market] = warmup_bars
+                except AngelOneError as exc:
+                    warmup_bars_by_mkt[market] = []
+                    p_errors.setdefault(market, []).append(f"WARMUP_{exc.code}: {exc.message}")
+
                 try:
                     bars = await rt.angel.get_historical_1m_candles(
                         exchange=MARKET_EXCHANGE[market],
@@ -840,7 +903,7 @@ def build_router() -> APIRouter:
                     u_bars[market] = bars
                 except AngelOneError as exc:
                     u_bars[market] = []
-                    p_errors[market] = [f"{exc.code}: {exc.message}"]
+                    p_errors.setdefault(market, []).append(f"{exc.code}: {exc.message}")
                     continue
 
                 if not bars:
@@ -850,6 +913,10 @@ def build_router() -> APIRouter:
                     all_contracts = await rt.angel.fetch_option_contracts(market)
                     contracts_by_mkt[market] = all_contracts
                     adapter = ApexPulseAdapter(market=market, account_mode="REPLAY", htf_mode="tv_historical")
+                    open_epoch = int(open_utc.timestamp())
+                    for wb in sorted(warmup_bars_by_mkt.get(market, []), key=lambda b: b.time):
+                        if wb.time < open_epoch:
+                            adapter.process_bar(wb, confirmed=True)
                     sigs = [sg for sg in adapter.process_bars(bars) if sg.action in ("BUY", "SELL")]
                     fetched_tokens: set[str] = set()
                     for sg in sigs:
@@ -881,13 +948,28 @@ def build_router() -> APIRouter:
                 u_bars[market] = []
                 p_errors[market] = ["ANGEL_NOT_CONFIGURED: Configure Angel One credentials to run verified replay."]
 
-        session, _ = rt.replay.run_consolidated_replay(
+        session, report = rt.replay.run_consolidated_replay(
             underlying_bars_by_market=u_bars,
             option_contracts_by_market=contracts_by_mkt,
             option_bars_by_token=opt_bars_by_token,
             trading_date=target_day,
+            warmup_bars_by_market=warmup_bars_by_mkt,
             provider_errors_by_market=p_errors,
         )
+        if rt.repo.enabled:
+            try:
+                await rt.repo.persist_replay_session(session, report)
+                for tr in report.trades:
+                    c_list = contracts_by_mkt.get(tr.market, [])
+                    matched = next((c for c in c_list if c.symbol == tr.option_symbol), None)
+                    await rt.repo.persist_closed_trade(
+                        trade=tr,
+                        exchange=matched.exchange if matched else MARKET_EXCHANGE[tr.market],
+                        token=matched.token if matched else "",
+                        idempotency_key=f"REPLAY:{session.id}:{tr.id}",
+                    )
+            except Exception as exc:
+                logger.warning("Failed to persist replay session %s to Supabase: %s", session.id, exc)
         return _replay_session_to_schema(session)
 
     @router.post(
