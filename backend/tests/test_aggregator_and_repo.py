@@ -255,3 +255,47 @@ def test_supabase_repository_sanitizes_nan_in_signal_and_decision():
         assert payload["x"] is None
 
     asyncio.run(_run())
+
+
+def test_persist_replay_session_matches_supabase_schema():
+    async def _run() -> None:
+        from app.replay.engine import ReplayDataQuality, ReplaySessionRecord
+
+        db = _FakeDb()
+        repo = SupabaseRepository(db)  # type: ignore[arg-type]
+        session = ReplaySessionRecord(
+            id="rpl-20261222-test",
+            trading_date="2026-12-22",
+            state="INCOMPLETE",
+            progress_percent=100,
+            started_at="2026-12-22T10:00:00+00:00",
+            completed_at="2026-12-22T10:01:00+00:00",
+            scheduled_for_ist="18:00",
+            overall_data_quality=ReplayDataQuality(
+                status="MISSING_OPTION_DATA",
+                underlying_data_verified=True,
+                option_data_verified=False,
+                coverage_percent=Decimal("100.00"),
+                missing_contracts=["BANKEX"],
+                warnings=[],
+                provider_errors=[],
+            ),
+            markets=[],
+            total_trades=0,
+            net_pnl=Decimal("0.00"),
+            errors=[],
+            warnings=[],
+            session_key="REPLAY:2026-12-22:apexpulse-v13.1m",
+            checkpoints={"NIFTY": "COMPLETED"},
+        )
+        await repo.persist_replay_session(session)
+        row = db.tables["replay_sessions"][0]
+        assert "overall_data_quality" not in row
+        assert "checkpoints" not in row
+        assert row["strategy_version"] == "apexpulse-v13.1m"
+        assert row["data_quality_status"] == "MISSING_OPTION_DATA"
+        assert row["underlying_verified"] is True
+        assert row["option_verified"] is False
+        assert row["session_key"] == "REPLAY:2026-12-22:apexpulse-v13.1m"
+
+    asyncio.run(_run())

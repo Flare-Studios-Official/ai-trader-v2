@@ -430,34 +430,41 @@ class SupabaseRepository:
         except Exception:
             return None
 
-    async def persist_replay_session(self, session: ReplaySessionRecord) -> None:
+    async def persist_replay_session(
+        self,
+        session: ReplaySessionRecord,
+        report: Optional[Any] = None,
+    ) -> None:
+        """Persist replay session using exact Supabase `replay_sessions` schema columns."""
         if not self.enabled:
             return
-        await self.db.upsert(
-            "replay_sessions",
-            {
-                "id": session.id,
-                "session_key": session.session_key,
-                "trading_date": session.trading_date,
-                "state": session.state,
-                "progress_percent": session.progress_percent,
-                "scheduled_for_ist": session.scheduled_for_ist,
-                "overall_data_quality": {
-                    "status": session.overall_data_quality.status,
-                    "underlying_data_verified": session.overall_data_quality.underlying_data_verified,
-                    "option_data_verified": session.overall_data_quality.option_data_verified,
-                    "coverage_percent": str(session.overall_data_quality.coverage_percent),
-                    "missing_contracts": session.overall_data_quality.missing_contracts,
-                    "warnings": session.overall_data_quality.warnings,
-                    "provider_errors": session.overall_data_quality.provider_errors,
-                },
-                "total_trades": session.total_trades,
-                "net_pnl": str(session.net_pnl),
-                "errors": session.errors,
-                "warnings": session.warnings,
-                "checkpoints": session.checkpoints,
-                "started_at": session.started_at,
-                "completed_at": session.completed_at,
-            },
-            on_conflict="id",
-        )
+        dq = session.overall_data_quality
+        payload: Dict[str, Any] = {
+            "id": session.id,
+            "session_key": session.session_key,
+            "trading_date": session.trading_date,
+            "state": session.state,
+            "progress_percent": session.progress_percent,
+            "strategy_version": "apexpulse-v13.1m",
+            "data_quality_status": dq.status,
+            "underlying_verified": bool(dq.underlying_data_verified),
+            "option_verified": bool(dq.option_data_verified),
+            "coverage_percent": str(dq.coverage_percent) if dq.coverage_percent is not None else None,
+            "missing_contracts": list(dq.missing_contracts),
+            "warnings": list(dq.warnings),
+            "errors": list(dq.provider_errors or session.errors),
+            "execution_assumptions": list(report.execution_assumptions) if report is not None else [],
+            "total_trades": session.total_trades,
+            "winning_trades": report.winning_trades if report is not None else 0,
+            "losing_trades": report.losing_trades if report is not None else 0,
+            "gross_pnl": str(report.gross_pnl) if report is not None else "0.00",
+            "total_charges": str(report.total_charges) if report is not None else "0.00",
+            "net_pnl": str(session.net_pnl),
+            "starting_capital": str(report.starting_capital) if report is not None else "30000.00",
+            "ending_capital": str(report.ending_capital) if report is not None else "30000.00",
+            "max_drawdown": str(report.max_drawdown) if report is not None and report.max_drawdown is not None else "0.00",
+            "started_at": session.started_at,
+            "completed_at": session.completed_at,
+            "scheduled_for_ist": session.scheduled_for_ist,
+        }
+        await self.db.upsert("replay_sessions", payload, on_conflict="session_key")
