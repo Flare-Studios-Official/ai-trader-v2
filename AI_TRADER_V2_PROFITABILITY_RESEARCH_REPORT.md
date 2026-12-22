@@ -80,6 +80,82 @@ A new, modular, **zero-lookahead** research engine (`backend/app/research/experi
 ## 6. Verification & Code Artifacts
 - **Research engine:** `backend/app/research/__init__.py`, `backend/app/research/experiments.py`
 - **Unit tests:** `backend/tests/test_research_experiments.py` (5 tests: zero-lookahead causal features, ATM/ITM offset selection, signal audit preservation, conservative intrabar SL/entry modes, objective ranking)
-- **Full backend test suite:** **`57 passed, 0 failed`** (`2.60s`, `EXIT=0`)
+- **Full backend test suite:** **`60 passed, 0 failed`** (`4.59s`, `EXIT=0`)
 - **Ruff:** **`All checks passed!`** (`EXIT=0`)
 - **Python compile:** **`EXIT=0`**
+
+---
+
+## 7. Phase 2 — Expanded 9-Session Chronological Walk-Forward Validation (`NIFTY`, `100.0%` Option Coverage)
+
+> [!CAUTION]
+> **Critical reversal of the 2-day result:** Across **9 consecutive real completed trading sessions (`2026-12-10` → `2026-12-22`)**, **both** 2-day "winners" (`cutoff_0945` and `quality_ge_50`) **performed WORSE than `baseline_fixed_1_lot`**. **NO reliable profitable configuration has been established.**
+
+### A. Data Sample & Coverage (Zero Synthetic Prices)
+- **Underlying warmup:** 30-day Angel One 1m NIFTY span (`2026-11-23` → `2026-12-22`, **`7,759` real bars**), ApexPulse V13 run continuously (unmodified).
+- **Option contracts:** **`29` unique active `NIFTY22DEC26` contracts** fetched once over the full span (`rate_stats: {'auth': 1, 'historical': 36, 'rate_limit_hits': 7, 'retries': 7}`).
+- **Signal option-candle coverage:** **`100.0%` priced on ALL 9 sessions** (`16, 13, 22, 16, 19, 21, 12, 13, 17` signals).
+- **Why 9 sessions instead of 20–40?** Angel One's active `OpenAPIScripMaster.json` drops expired weekly/monthly contracts, and earlier dates of `NIFTY22DEC26` had sparse 1m volume (`2–177 bars/day` before `2026-12-10`). `2026-12-10 → 2026-12-22` is the largest **high-coverage (`100%`), zero-synthetic** consecutive sample available from free Angel One data.
+- **Chronological split (zero leakage):** `DEV = Dec 10, 11, 14, 15` | `VAL = Dec 16, 17, 18` | `OOS = Dec 21, 22`.
+
+### B. Full 9-Session Consolidated Comparison (`NIFTY`, `fixed_1_lot`, `10 bps` Slippage)
+| Configuration | Tr | Tr/S | WR % | PF | Expectancy (₹) | Avg W / Avg L (₹) | Charges (₹) | **Net P&L (₹)** | Worst MDD (₹) | Max CL | Prof Sess % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`baseline_fixed_1_lot`** | 144 | 16.00 | 29.86 | 0.76 | -119.34 | 1,263.55 / -708.09 | 9,743.06 | **-17,184.26** | -9,558.16 | 14 | 44.44 |
+| `exit_be_20pct` | 144 | 16.00 | 28.47 | 0.76 | **-115.64** | 1,280.67 / -671.45 | 9,743.80 | **-16,652.00** | -9,558.16 | 14 | 44.44 |
+| `cutoff_0945_plus_be20` | 131 | 14.56 | 28.24 | 0.72 | -129.46 | 1,153.82 / -634.58 | 8,873.51 | -16,958.86 | -8,023.43 | 12 | 33.33 |
+| `cutoff_0945_plus_q50` | 128 | 14.22 | 28.91 | 0.71 | -137.46 | 1,153.82 / -662.49 | 8,684.51 | -17,595.36 | -8,023.43 | 11 | 33.33 |
+| **`cutoff_0945`** *(rejected)* | 131 | 14.56 | 28.24 | 0.69 | -148.23 | 1,153.82 / -660.74 | 8,870.03 | **-19,418.23** | -8,023.43 | 12 | 33.33 |
+| **`quality_ge_50`** *(rejected)* | 138 | 15.33 | 30.43 | 0.71 | -144.05 | 1,153.36 / -711.67 | 9,345.17 | **-19,879.07** | -9,043.34 | 12 | 44.44 |
+
+*Cost insight:* Statutory charges alone (**`₹9,743.06`**) accounted for **56.7%** of the entire `baseline_fixed_1_lot` loss!
+
+### C. Chronological Walk-Forward Split (`DEV | VAL | OOS`)
+| Configuration | `DEV` (`Dec 10–15`, 4 sess) | `VAL` (`Dec 16–18`, 3 sess) | `OOS` (`Dec 21–22`, 2 sess) |
+|---|---|---|---|
+| `baseline_fixed_1_lot` | 64 tr, `-₹12,979.65` (PF `0.66`) | 50 tr, `-₹3,794.77` (PF `0.81`) | 30 tr, `-₹409.84` (PF `0.97`) |
+| `cutoff_0945` | 59 tr, **`-₹16,696.61`** (PF `0.52`) | 47 tr, **`-₹5,545.32`** (PF `0.70`) | 25 tr, `+₹2,823.70` (PF `1.32`) |
+| `quality_ge_50` | 61 tr, **`-₹17,982.87`** (PF `0.51`) | 50 tr, `-₹3,794.77` (PF `0.81`) | 27 tr, `+₹1,898.57` (PF `1.16`) |
+| `cutoff_0945_plus_q50` | 58 tr, `-₹15,937.00` (PF `0.53`) | 47 tr, `-₹5,545.32` (PF `0.70`) | 23 tr, `+₹3,886.96` (PF `1.50`) |
+| `cutoff_0945_plus_be20` | 59 tr, `-₹16,696.61` (PF `0.52`) | 47 tr, `-₹5,545.32` (PF `0.70`) | 25 tr, `+₹5,283.07` (PF `1.83`) |
+| `exit_be_20pct` | 64 tr, `-₹12,979.65` (PF `0.66`) | 50 tr, `-₹3,794.77` (PF `0.81`) | 30 tr, `+₹122.42` (PF `1.01`) |
+
+### D. Individual Daily Net P&L (`₹`, `10 bps` Slippage)
+| Date | Regime | `baseline_1L` | `cutoff_0945` | `quality_ge_50` | `cutoff+q50` | `cutoff+be20` | `exit_be_20pct` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `2026-12-10` | BEAR / HIGH | -7,051.30 | -6,841.87 | -7,051.30 | -6,841.87 | -6,841.87 | -7,051.30 |
+| `2026-12-11` | **BULL / HIGH** | **+7,048.58** | +5,039.39 | +5,039.39 | +5,039.39 | +5,039.39 | **+7,048.58** |
+| `2026-12-14` | SIDE / HIGH | -9,558.16 | -7,331.35 | -8,408.18 | -6,571.74 | -7,331.35 | -9,558.16 |
+| `2026-12-15` | BEAR / HIGH | -3,418.77 | -7,562.78 | -7,562.78 | -7,562.78 | -7,562.78 | -3,418.77 |
+| `2026-12-16` | BEAR / HIGH | +17.46 | -3,019.13 | +17.46 | -3,019.13 | -3,019.13 | +17.46 |
+| `2026-12-17` | SIDE / LOW | -8,503.89 | -7,173.48 | -8,503.89 | -7,173.48 | -7,173.48 | -8,503.89 |
+| `2026-12-18` | SIDE / HIGH | +4,691.66 | +4,647.29 | +4,691.66 | +4,647.29 | +4,647.29 | +4,691.66 |
+| `2026-12-21` | BEAR / LOW | -3,422.14 | -955.60 | -1,619.81 | -398.42 | -565.51 | -3,441.62 |
+| `2026-12-22` | BEAR / HIGH (EXP) | +3,012.30 | +3,779.30 | +3,518.38 | +4,285.38 | +5,848.58 | +3,564.04 |
+
+### E. Performance by Market Regime (`baseline_fixed_1_lot`)
+| Regime | Trades | Net P&L (₹) | Expectancy (₹) | WR % |
+|---|---:|---:|---:|---:|
+| **`BULLISH`** (`Dec 11`, `+1.30%`) | 13 | **+7,048.58** | **+542.20** | 30.77 |
+| `HIGH_VOL` | 112 | -5,258.23 | -46.95 | 29.46 |
+| `BEARISH` | 79 | -10,862.45 | -137.50 | 32.91 |
+| `LOW_VOL` | 32 | -11,926.03 | -372.69 | 31.25 |
+| **`SIDEWAYS`** | 52 | **-13,370.39** | **-257.12** | 25.00 |
+
+### F. Slippage Stress Test (9-Session Net P&L `₹`)
+| Configuration | `0 bps` | `10 bps` | `25 bps` | `50 bps` |
+|---|---:|---:|---:|---:|
+| `baseline_fixed_1_lot` | -13,724.62 | -17,184.26 | -20,062.36 | -26,881.08 |
+| `exit_be_20pct` | -13,279.98 | -16,652.00 | -19,400.36 | -26,002.21 |
+| `cutoff_0945_plus_be20` | -14,126.68 | -16,958.86 | -20,599.12 | -27,233.27 |
+| `cutoff_0945_plus_q50` | -14,753.50 | -17,595.36 | -21,249.77 | -27,772.81 |
+| `cutoff_0945` | -16,528.29 | -19,418.23 | -23,144.76 | -29,922.42 |
+| `quality_ge_50` | -16,834.51 | -19,879.07 | -23,548.73 | -29,450.55 |
+
+### G. Final Phase 2 Verdict & Safe Recommendation
+1. **No reliable profitable configuration has been established.** Even at `0 bps` slippage, every tested config lost `-₹13,280` to `-₹16,835` over the 9 sessions.
+2. **Do NOT promote `cutoff_0945`, `quality_ge_50`, or `cutoff_0945_plus_q50`.** Their Dec 21–22 outperformance was a 2-day sample artifact that reversed in `DEV` (`-₹16.7k` / `-₹18.0k`) and `VAL` (`-₹5.5k`).
+3. **Keep `fixed_1_lot` as the safe paper-trading baseline** (₹5,000 reserve intact, immutable ApexPulse V13 signals, paper-only).
+4. **Root structural cause confirmed:** Trading **16 reversals/day** on **1-minute ATM options** loses heavily to **statutory charges (`₹9,743` = 56.7% of loss)** + theta decay during `SIDEWAYS` / `LOW_VOL` churn. Future research should collect **live daily snapshots** (with bid/ask & OI) over 20–40 sessions and separately evaluate **higher-timeframe (5m/15m) execution or lower trade-frequency rules** in shadow mode — never altering the protected ApexPulse V13 baseline.
+
+- **Phase 2 code & tests:** `backend/app/research/phase2.py`, `backend/tests/test_phase2_validation.py` (`3/3` passed; full suite **`60/60` passed**).
