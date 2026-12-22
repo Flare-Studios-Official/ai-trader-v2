@@ -119,7 +119,17 @@ def test_scrip_master_strike_normalization_regression():
 
 
 def test_trades_date_filters_and_analytics_series():
-    app = create_app()
+    isolated = Settings(
+        supabase_url="",
+        supabase_service_key="",
+        supabase_anon_key="",
+        angel_api_key="",
+        angel_client_code="",
+        angel_pin="",
+        angel_totp_secret="",
+        api_admin_token="",
+    )
+    app = create_app(isolated)
     rt = app.state.runtime
     c = OptionContract(
         underlying="NIFTY",

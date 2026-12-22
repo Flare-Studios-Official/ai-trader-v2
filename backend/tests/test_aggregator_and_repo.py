@@ -65,6 +65,28 @@ def test_minute_aggregator_dedup_out_of_order_rollover_and_gap():
     assert gaps[0][0] == "NSE" and gaps[0][1] == "99926000"
 
 
+def test_minute_aggregator_late_tick_and_fresh_ltp_map():
+    agg = MinuteCandleAggregator()
+    base = datetime(2026, 12, 21, 3, 45, 0, tzinfo=timezone.utc)
+
+    t1 = parse_angel_ws_binary_tick(_build_ws_ltp_frame(1, "99926000", int(base.timestamp() * 1000), 2550000))
+    t_next = parse_angel_ws_binary_tick(_build_ws_ltp_frame(1, "99926000", int((base.timestamp() + 65) * 1000), 2552000))
+    t_late = parse_angel_ws_binary_tick(_build_ws_ltp_frame(1, "99926000", int((base.timestamp() + 30) * 1000), 2540000))
+
+    assert agg.ingest_tick(t1) is None
+    confirmed = agg.ingest_tick(t_next)
+    assert confirmed is not None
+    # Late tick belonging to an already-confirmed minute must be dropped
+    assert agg.ingest_tick(t_late) is None
+    assert agg.late_ticks_dropped == 1
+    assert agg.last_ltp_by_key[("NSE", "99926000")] == Decimal("25520.00")
+
+    now_fresh = datetime.fromtimestamp(base.timestamp() + 75, tz=timezone.utc)
+    now_stale = datetime.fromtimestamp(base.timestamp() + 130, tz=timezone.utc)
+    assert agg.fresh_ltp_map(now_fresh, max_age_seconds=30) == {("NSE", "99926000"): Decimal("25520.00")}
+    assert agg.fresh_ltp_map(now_stale, max_age_seconds=30) == {}
+
+
 class _FakeDb:
     def __init__(self) -> None:
         self.enabled = True
@@ -72,14 +94,24 @@ class _FakeDb:
             "paper_accounts": [],
             "positions": [],
             "transactions": [],
+            "account_settings": [],
+            "strategy_signals": [],
+            "audit_log": [],
             "system_kv": [],
             "engine_heartbeats": [],
         }
 
     async def select(self, table: str, params: Dict[str, str] | None = None) -> List[Dict[str, Any]]:
         rows = list(self.tables.get(table, []))
-        if table == "system_kv" and params and params.get("key") == "eq.auto_trade_state":
-            return [r for r in rows if r.get("key") == "auto_trade_state"]
+        if params:
+            for k, v in params.items():
+                if isinstance(v, str) and v.startswith("eq."):
+                    target = v[3:]
+                    rows = [r for r in rows if str(r.get(k)) == target]
+            if "limit" in params and "offset" in params:
+                off = int(params["offset"])
+                lim = int(params["limit"])
+                rows = rows[off : off + lim]
         return rows
 
     async def upsert(self, table: str, payload: Any, on_conflict: str | None = None) -> List[Dict[str, Any]]:
@@ -87,9 +119,23 @@ class _FakeDb:
         tbl = self.tables.setdefault(table, [])
         for it in items:
             if on_conflict:
-                tbl[:] = [r for r in tbl if r.get(on_conflict) != it.get(on_conflict)]
+                tbl[:] = [r for r in tbl if str(r.get(on_conflict)) != str(it.get(on_conflict))]
             tbl.append(it)
         return items
+
+
+def test_supabase_repository_fail_closed_unhydrated_persist():
+    async def _run() -> None:
+        db = _FakeDb()
+        repo = SupabaseRepository(db)  # type: ignore[arg-type]
+        broker = PaperBroker()
+        try:
+            await repo.persist_account(broker, "LIVE_PAPER")
+            raise AssertionError("Expected RuntimeError when persisting un-hydrated broker")
+        except RuntimeError as exc:
+            assert "un-hydrated" in str(exc)
+
+    asyncio.run(_run())
 
 
 def test_supabase_repository_restart_hydration_roundtrip():
@@ -101,6 +147,10 @@ def test_supabase_repository_restart_hydration_roundtrip():
         repo = SupabaseRepository(db)  # type: ignore[arg-type]
 
         broker = PaperBroker()
+        # Hydrate empty DB first so P0-4 safety guard allows writes
+        await repo.hydrate_broker(broker)
+        assert repo.is_hydrated is True
+
         c = OptionContract(
             underlying="NIFTY",
             symbol="NIFTY22DEC2625600CE",
@@ -116,7 +166,8 @@ def test_supabase_repository_restart_hydration_roundtrip():
         assert pos is not None
         await repo.persist_account(broker, "LIVE_PAPER")
         await repo.persist_position(pos)
-        await repo.persist_transaction(broker.get_account("LIVE_PAPER").transactions[-1])
+        await repo.persist_transactions(broker.get_account("LIVE_PAPER").transactions)
+        await repo.persist_adapter_state("NIFTY", "c3RhdGU=")
 
         mgr = AutoTradeManager(ExchangeCalendar())
         mgr.state = AutoTradeState(
@@ -132,8 +183,9 @@ def test_supabase_repository_restart_hydration_roundtrip():
         # Simulate brand-new worker restart with empty memory
         restarted_broker = PaperBroker()
         restarted_mgr = AutoTradeManager(ExchangeCalendar())
-        await repo.hydrate_broker(restarted_broker)
-        await repo.hydrate_auto_trade_state(restarted_mgr)
+        restarted_repo = SupabaseRepository(db)  # type: ignore[arg-type]
+        await restarted_repo.hydrate_broker(restarted_broker)
+        await restarted_repo.hydrate_auto_trade_state(restarted_mgr)
 
         restored_acct = restarted_broker.get_account("LIVE_PAPER")
         assert restored_acct.open_position is not None
@@ -143,5 +195,63 @@ def test_supabase_repository_restart_hydration_roundtrip():
         assert restarted_mgr.state.enabled is True
         assert restarted_mgr.state.policy == "AUTO_SELECT_ON_OPEN"
         assert restarted_mgr.state.configured_markets == ["NIFTY", "SENSEX"]
+        assert await restarted_repo.hydrate_adapter_state("NIFTY") == "c3RhdGU="
+
+        # Close the trade using original position_id and verify no stale OPEN row remains (P0-3)
+        trade, _ = restarted_broker.close_position("LIVE_PAPER", Decimal("95.00"), "OPPOSITE_SIGNAL")
+        assert trade is not None
+        await restarted_repo.persist_closed_trade(
+            trade,
+            exchange="NFO",
+            token="58598",
+            idempotency_key="restart-key-1",
+            position_id=pos.id,
+        )
+        open_rows = [r for r in db.tables["positions"] if r["status"] == "OPEN"]
+        closed_rows = [r for r in db.tables["positions"] if r["status"] == "CLOSED"]
+        assert len(open_rows) == 0
+        assert len(closed_rows) == 1
+        assert closed_rows[0]["id"] == pos.id
+
+    asyncio.run(_run())
+
+
+def test_supabase_repository_sanitizes_nan_in_signal_and_decision():
+    async def _run() -> None:
+        from app.strategy.adapter import StrategySignal
+
+        db = _FakeDb()
+        repo = SupabaseRepository(db)  # type: ignore[arg-type]
+        sig = StrategySignal(
+            idempotency_key="sig-nan-1",
+            market="NIFTY",
+            strategy_version="apexpulse-v13.1m",
+            strategy_sha256="abc",
+            action="BUY",
+            option_type="CE",
+            confirmed=True,
+            signal_status="CONFIRMED",
+            candle_time_utc="2026-12-21T03:45:00+00:00",
+            candle_epoch=1766288700,
+            close_price=Decimal("25600.00"),
+            trend_dir=1,
+            st_baseline=25580.0,
+            quality_score=43,
+            quality_tier="STANDARD",
+            fuel_state="NORMAL",
+            alert_message=None,
+            tooltip=None,
+            bar_index=10,
+            raw_values={"atr": float("nan"), "slope": float("inf"), "ok": 1.5},
+        )
+        await repo.persist_signal(sig)
+        meta = db.tables["strategy_signals"][0]["metadata"]
+        assert meta["atr"] is None
+        assert meta["slope"] is None
+        assert meta["ok"] == 1.5
+
+        await repo.persist_decision({"event": "SKIP", "market": "NIFTY", "x": float("-inf")})
+        payload = db.tables["audit_log"][0]["payload"]
+        assert payload["x"] is None
 
     asyncio.run(_run())

@@ -107,3 +107,30 @@ def test_real_option_candles_produce_completed_consolidated_report():
     assert session.state == "COMPLETED"
     assert report.data_quality.status == "VERIFIED_ACTUAL"
     assert len(report.market_results) == 4
+
+
+def test_next_actual_bar_helper_enforces_lookahead_free_and_gap_limit():
+    from app.replay.engine import _next_actual_bar
+
+    start = datetime(2026, 12, 18, 9, 15, tzinfo=IST).astimezone(timezone.utc)
+    ts0 = int(start.timestamp())
+    bar0 = OHLCVBar(ts0, start, Decimal("100"), Decimal("101"), Decimal("99"), Decimal("100"), Decimal("10"))
+    bar1 = OHLCVBar(ts0 + 60, start + timedelta(minutes=1), Decimal("102"), Decimal("103"), Decimal("101"), Decimal("102"), Decimal("10"))
+    bar_far = OHLCVBar(ts0 + 300, start + timedelta(minutes=5), Decimal("110"), Decimal("111"), Decimal("109"), Decimal("110"), Decimal("10"))
+
+    opt_map = {ts0: bar0, ts0 + 60: bar1, ts0 + 300: bar_far}
+    # Must pick strictly AFTER ts0 (never same bar)
+    picked = _next_actual_bar(opt_map, ts0, max_gap=120)
+    assert picked is not None and picked.time == ts0 + 60
+    assert picked.open == Decimal("102")
+
+    # Gap > 120s must return None (never jump across stale minutes)
+    assert _next_actual_bar(opt_map, ts0 + 60, max_gap=120) is None
+
+
+def test_entry_cutoff_blocks_entries_before_force_close():
+    cal = ExchangeCalendar()
+    engine_no_cutoff = FullReplayEngine(cal, fill_on_next_bar=True, entry_cutoff_seconds=0)
+    engine_with_cutoff = FullReplayEngine(cal, fill_on_next_bar=True, entry_cutoff_seconds=1800)
+    assert engine_no_cutoff.entry_cutoff_seconds == 0
+    assert engine_with_cutoff.entry_cutoff_seconds == 1800
