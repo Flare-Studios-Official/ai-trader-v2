@@ -10,6 +10,8 @@ Fixes implemented from the Master Forensic Audit:
 - P1-6: Always runs signal generation & adapter state updates (gates only order entries on Auto Trade).
 - P1-8/P1-9: Exchange-keyed `(exchange, token)` fresh LTP map with staleness filtering.
 - P1-14/P1-15/P1-17: Persists ALL transactions per tick, durable skip decisions, and adapter state.
+- DONCHIAN_10_15M: 7-second loop monitors open positions & MTM every 7s; strategy evaluates ONLY
+  on strictly completed IST-aligned 15-minute candles via FifteenMinuteCandleAggregator.
 """
 from __future__ import annotations
 
@@ -24,6 +26,7 @@ from app.calendar.exchange_calendar import MARKET_EXCHANGE, MARKET_INDEX_TOKENS
 from app.config import LOCKED_SCHEDULER_INTERVAL_SECONDS, PRIORITY_ORDER, Settings
 from app.logging_setup import configure_logging
 from app.market_data.aggregator import MinuteCandleAggregator, parse_angel_ws_binary_tick
+from app.market_data.candles_15m import FifteenMinuteCandleAggregator
 from app.market_data.models import OHLCVBar
 from app.scheduler.scheduler import SchedulerMetrics, SevenSecondScheduler
 
@@ -39,6 +42,7 @@ async def main() -> None:
     settings = Settings()
     runtime = AppRuntime(settings)
     aggregator = MinuteCandleAggregator()
+    aggregator_15m = FifteenMinuteCandleAggregator()
     pending_confirmed_bars: Dict[str, List[OHLCVBar]] = {}
     cached_contracts: Dict[str, List] = {}
     last_contract_refresh: datetime | None = None
@@ -98,9 +102,16 @@ async def main() -> None:
             )
 
     def _enqueue_bar(market: str, bar: OHLCVBar) -> None:
+        if runtime.engine.strategy_timeframe == "15m":
+            closed_15m = aggregator_15m.ingest_confirmed_1m(market, bar)
+            if closed_15m is None:
+                return
+            target_bar = closed_15m
+        else:
+            target_bar = bar
         queue = pending_confirmed_bars.setdefault(market, [])
-        if all(existing.time != bar.time for existing in queue):
-            queue.append(bar)
+        if all(existing.time != target_bar.time for existing in queue):
+            queue.append(target_bar)
             queue.sort(key=lambda b: b.time)
 
     async def _recover_gaps() -> None:
@@ -148,6 +159,14 @@ async def main() -> None:
             market = _INDEX_TOKEN_TO_MARKET.get((closed_bar.exchange, closed_bar.token))
             if market:
                 _enqueue_bar(market, closed_bar)
+
+        # Flush any strictly completed 15m buckets past their closing boundary (DONCHIAN_10_15M)
+        if runtime.engine.strategy_timeframe == "15m":
+            for market, closed_15m in aggregator_15m.flush_closed(now).items():
+                queue = pending_confirmed_bars.setdefault(market, [])
+                if all(existing.time != closed_15m.time for existing in queue):
+                    queue.append(closed_15m)
+                    queue.sort(key=lambda b: b.time)
 
         await _recover_gaps()
 
@@ -221,7 +240,7 @@ async def main() -> None:
 
     scheduler = SevenSecondScheduler(
         tick_fn=engine_tick,
-        should_run_heavy_work=lambda: True,  # P1-6: Always advance ApexPulse brain; orders gated inside engine
+        should_run_heavy_work=lambda: True,  # P1-6: Always advance strategy brain; orders gated inside engine
         heartbeat_fn=persist_heartbeat,
         interval_seconds=LOCKED_SCHEDULER_INTERVAL_SECONDS,
     )
@@ -257,7 +276,7 @@ async def main() -> None:
         logger.warning("Angel One credentials not configured — worker running in heartbeat-only mode.")
 
     logger.info(
-        "AI Trader V2 worker started (locked 7s scheduler)",
+        "AI Trader V2 worker started (locked 7s scheduler, 15m strategy aggregation)",
         extra={"event": "worker_started"},
     )
     await asyncio.gather(*tasks)
