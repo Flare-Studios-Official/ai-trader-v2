@@ -19,10 +19,24 @@ from app.paper_broker.broker import PaperBroker, PaperTrade
 from app.strategy.adapter import ApexPulseAdapter
 
 TWO_DP = Decimal("0.01")
+MAX_FILL_GAP_SECONDS = 120  # Actual option candle must exist within 2 minutes; never synthetic.
 
 
 def _q2(val: Decimal) -> Decimal:
     return val.quantize(TWO_DP, rounding=ROUND_HALF_UP)
+
+
+def _next_actual_bar(
+    opt_map: Dict[int, OHLCVBar],
+    ts: int,
+    max_gap: int = MAX_FILL_GAP_SECONDS,
+) -> Optional[OHLCVBar]:
+    """First REAL option candle strictly after ts, within max_gap seconds. Never synthetic (P1-1 / M1)."""
+    later = [t for t in opt_map if t > ts]
+    if not later:
+        return None
+    nxt = min(later)
+    return opt_map[nxt] if nxt - ts <= max_gap else None
 
 
 @dataclass
@@ -124,11 +138,15 @@ class FullReplayEngine:
         min_coverage_pct: Decimal = Decimal("90.00"),
         slippage_bps: Decimal = Decimal("10"),
         scheduled_for_ist: str = DEFAULT_REPLAY_SCHEDULE_IST,
+        fill_on_next_bar: bool = True,
+        entry_cutoff_seconds: int = 0,
     ) -> None:
         self.calendar = calendar
         self.min_coverage_pct = min_coverage_pct
         self.slippage_bps = slippage_bps
         self.scheduled_for_ist = scheduled_for_ist
+        self.fill_on_next_bar = fill_on_next_bar
+        self.entry_cutoff_seconds = entry_cutoff_seconds
         self.sessions: Dict[str, ReplaySessionRecord] = {}
         self.reports: Dict[str, ReplayReportRecord] = {}
         self.history_order: List[str] = []
@@ -234,9 +252,9 @@ class FullReplayEngine:
             for bar in bars:
                 bars_by_ts.setdefault(bar.time, {})[market] = bar
 
-        # Index option bars by token -> epoch -> bar (validated, NO interpolation)
+        # Index option bars by token -> epoch -> bar (validated, NO interpolation; keep report for P1-10)
         for token, raw_opt_bars in option_bars_by_token.items():
-            clean_opt, _ = validate_and_clean_candles(
+            clean_opt, opt_report = validate_and_clean_candles(
                 raw_bars=raw_opt_bars,
                 interval_seconds=60,
                 session_start_utc=open_utc,
@@ -245,6 +263,11 @@ class FullReplayEngine:
                 min_coverage_pct=Decimal("0.00"),
             )
             validated_options[token] = {b.time: b for b in clean_opt}
+            if opt_report.warnings or opt_report.errors:
+                for w in opt_report.warnings:
+                    all_warnings.append(f"OPTION[{token}]:{w}")
+                for e in opt_report.errors:
+                    all_warnings.append(f"OPTION[{token}]:{e}")
 
         equity_curve: List[Decimal] = [LOCKED_STARTING_CAPITAL_INR]
         market_signals_count: Dict[str, int] = {m: 0 for m in PRIORITY_ORDER}
@@ -280,7 +303,11 @@ class FullReplayEngine:
                         replay_session_id=session_id,
                     )
                     equity_curve.append(replay_acct.current_balance)
-                # Never open a new position inside the 15:20+ IST force-close window.
+                # P1-3: Still advance ApexPulse adapters during 15:20-15:29 IST; only gate new entries.
+                for market in PRIORITY_ORDER:
+                    bar = slice_bars.get(market)
+                    if bar is not None:
+                        adapters[market].process_bar(bar, confirmed=True)
                 continue
 
             # Update mark-to-market on open position if actual candle exists
@@ -300,27 +327,46 @@ class FullReplayEngine:
                     continue
                 market_signals_count[market] += 1
 
-                # Handle opposite signal in same market
+                # Handle opposite signal in same market (Solution 1 + Solution 2)
                 if (
                     replay_acct.open_position is not None
                     and replay_acct.open_position.market == market
                     and replay_acct.open_position.option_type != sig.option_type
                 ):
                     pos = replay_acct.open_position
-                    opt_bar = validated_options.get(pos.option_token, {}).get(ts)
-                    if opt_bar is not None:
+                    opt_map_exit = validated_options.get(pos.option_token, {})
+                    if self.fill_on_next_bar:
+                        exit_bar = _next_actual_bar(opt_map_exit, ts)
+                        exit_px_raw = exit_bar.open if exit_bar is not None else None
+                        exit_ts_iso = exit_bar.timestamp.isoformat() if exit_bar is not None else ts_iso
+                    else:
+                        exit_bar = opt_map_exit.get(ts)
+                        exit_px_raw = exit_bar.close if exit_bar is not None else None
+                        exit_ts_iso = ts_iso
+
+                    if exit_bar is not None and exit_px_raw is not None:
                         replay_broker.close_position(
                             account_mode="REPLAY",
-                            exit_price=self._apply_slippage(opt_bar.close, "SELL"),
+                            exit_price=self._apply_slippage(exit_px_raw, "SELL"),
                             exit_reason=f"OPPOSITE_SIGNAL_{sig.action}",
                             force_closed=False,
-                            exit_time_utc=ts_iso,
+                            exit_time_utc=exit_ts_iso,
                             replay_session_id=session_id,
                         )
                         equity_curve.append(replay_acct.current_balance)
+                    else:
+                        market_dq[market].warnings.append(f"REVERSAL_EXIT_UNPRICED:{pos.option_symbol}")
 
                 if replay_acct.open_position is not None:
                     market_blocked_by_priority[market] += 1
+                    continue
+
+                # Optional entry cut-off variant (Solution 5, default 0 = disabled)
+                if (
+                    self.entry_cutoff_seconds > 0
+                    and (force_close_epoch - ts) <= self.entry_cutoff_seconds
+                ):
+                    market_dq[market].warnings.append(f"ENTRY_CUTOFF:{sig.action}:{ts}")
                     continue
 
                 # Resolve real option contract eligible at trade time
@@ -337,19 +383,28 @@ class FullReplayEngine:
                     market_missing[market].append(missing_label)
                     continue
 
-                # Use next available actual option candle (no lookahead, no synthetic price!)
+                # P1-1 / Solution 1: Earliest executable fill after signal confirmation = NEXT minute open
                 opt_map = validated_options.get(contract.token, {})
-                next_ts_candidates = sorted(t for t in opt_map.keys() if t >= ts)
-                if not next_ts_candidates:
-                    market_missing[market].append(contract.symbol)
-                    continue
+                if self.fill_on_next_bar:
+                    entry_bar = _next_actual_bar(opt_map, ts)
+                    if entry_bar is None:
+                        market_missing[market].append(contract.symbol)
+                        continue
+                    if int(entry_bar.time) >= force_close_epoch:
+                        continue
+                    fill_price = self._apply_slippage(entry_bar.open, "BUY")
+                else:
+                    next_ts_candidates = sorted(t for t in opt_map.keys() if t >= ts)
+                    if not next_ts_candidates:
+                        market_missing[market].append(contract.symbol)
+                        continue
+                    entry_bar = opt_map[next_ts_candidates[0]]
+                    fill_price = self._apply_slippage(
+                        entry_bar.open if next_ts_candidates[0] > ts else entry_bar.close,
+                        "BUY",
+                    )
 
-                entry_bar = opt_map[next_ts_candidates[0]]
                 market_opt_verified[market] = True
-                fill_price = self._apply_slippage(
-                    entry_bar.open if next_ts_candidates[0] > ts else entry_bar.close,
-                    "BUY",
-                )
                 opened_pos, open_reason = replay_broker.open_position(
                     account_mode="REPLAY",
                     contract=contract,
