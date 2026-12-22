@@ -1,16 +1,15 @@
 """
 Portable persistent Python worker for AI Trader V2.
 
-Runs:
-  - Locked 7-second monotonic server-side scheduler
-  - Single managed Angel One WebSocket 2.0 binary tick stream -> 1m candle aggregator
-  - REST historical gap recovery when a minute gap is detected
-  - Live Paper ApexPulse V13 engine (exact unmodified strategy brain)
-  - Full Supabase hydration on startup & persistence for heartbeats, accounts,
-    positions, trades, transactions, signals, and Auto Trade state
-
-NOTE: Do NOT run this as a Vercel serverless function or browser timer.
-Deploy on a persistent container host (Docker / VPS / dedicated worker).
+Fixes implemented from the Master Forensic Audit:
+- P0-1/P0-2: Refreshes Auto Trade state from `account_settings` (id=1) every tick.
+- P0-3: Persists closed trades by closing the original OPEN position row in Supabase.
+- P0-4: Fail-closed startup hydration — halts cleanly if DB hydration fails (never overwrites balance).
+- P0-5: Subscribes resolved option tokens & open-position option token on the WS 2.0 stream.
+- P1-5: Per-market chronological bar queue (List[OHLCVBar]) — never drops earlier confirmed bars.
+- P1-6: Always runs signal generation & adapter state updates (gates only order entries on Auto Trade).
+- P1-8/P1-9: Exchange-keyed `(exchange, token)` fresh LTP map with staleness filtering.
+- P1-14/P1-15/P1-17: Persists ALL transactions per tick, durable skip decisions, and adapter state.
 """
 from __future__ import annotations
 
@@ -18,7 +17,7 @@ import asyncio
 import logging
 import signal
 from datetime import datetime, timedelta, timezone
-from typing import Dict
+from typing import Dict, List
 
 from app.api.routes import AppRuntime
 from app.calendar.exchange_calendar import MARKET_EXCHANGE, MARKET_INDEX_TOKENS
@@ -30,7 +29,6 @@ from app.scheduler.scheduler import SchedulerMetrics, SevenSecondScheduler
 
 logger = logging.getLogger(__name__)
 
-# Reverse map from (exchange, index_token) -> market symbol
 _INDEX_TOKEN_TO_MARKET: Dict[tuple[str, str], str] = {
     (MARKET_EXCHANGE[m], MARKET_INDEX_TOKENS[m]): m for m in PRIORITY_ORDER
 }
@@ -41,14 +39,27 @@ async def main() -> None:
     settings = Settings()
     runtime = AppRuntime(settings)
     aggregator = MinuteCandleAggregator()
-    pending_confirmed_bars: Dict[str, OHLCVBar] = {}
+    pending_confirmed_bars: Dict[str, List[OHLCVBar]] = {}
+    cached_contracts: Dict[str, List] = {}
+    last_contract_refresh: datetime | None = None
     stop_event = asyncio.Event()
 
-    # Restart recovery: hydrate accounts, open positions, trades, transactions & Auto Trade state
+    # P0-4: Fail-closed restart recovery! Halt worker if DB hydration fails.
     if runtime.repo.enabled:
-        await runtime.repo.hydrate_broker(runtime.broker)
-        await runtime.repo.hydrate_auto_trade_state(runtime.auto_trade)
-        logger.info("Hydrated broker and Auto Trade state from Supabase", extra={"event": "worker_hydrated"})
+        try:
+            await runtime.repo.hydrate_broker(runtime.broker)
+            await runtime.repo.hydrate_auto_trade_state(runtime.auto_trade)
+            for m in PRIORITY_ORDER:
+                saved_b64 = await runtime.repo.hydrate_adapter_state(m)
+                if saved_b64:
+                    try:
+                        runtime.engine.adapters[m].restore_state_b64(saved_b64)
+                    except ValueError as exc:
+                        logger.warning("Skipped stale adapter state for %s: %s", m, exc)
+            logger.info("Hydrated broker, Auto Trade, and adapter state from Supabase", extra={"event": "worker_hydrated"})
+        except Exception as exc:
+            logger.exception("CRITICAL: Supabase hydration failed — refusing to start worker to prevent overwriting account state (P0-4).")
+            raise SystemExit(1) from exc
 
     loop = asyncio.get_running_loop()
     for sig_name in ("SIGINT", "SIGTERM"):
@@ -86,9 +97,11 @@ async def main() -> None:
                 on_conflict="worker_id",
             )
 
-    def should_run_heavy_work() -> bool:
-        has_open = runtime.broker.get_account("LIVE_PAPER").open_position is not None
-        return runtime.auto_trade.state.enabled or has_open
+    def _enqueue_bar(market: str, bar: OHLCVBar) -> None:
+        queue = pending_confirmed_bars.setdefault(market, [])
+        if all(existing.time != bar.time for existing in queue):
+            queue.append(bar)
+            queue.sort(key=lambda b: b.time)
 
     async def _recover_gaps() -> None:
         for exch, tok, missing_from, missing_to in aggregator.pop_gaps():
@@ -102,56 +115,113 @@ async def main() -> None:
                     from_dt_utc=datetime.fromtimestamp(missing_from, tz=timezone.utc),
                     to_dt_utc=datetime.fromtimestamp(missing_to, tz=timezone.utc),
                 )
-                for rb in recovered:
-                    # Feed strictly chronological bars directly into strategy engine adapter
+                for rb in sorted(recovered, key=lambda b: b.time):
                     if rb.time > runtime.engine.last_processed_candle.get(market, 0):
-                        pending_confirmed_bars[market] = rb
+                        _enqueue_bar(market, rb)
             except Exception:
                 logger.warning("REST gap recovery failed", extra={"event": "gap_recovery_failed", "market": market})
 
     async def engine_tick() -> None:
+        nonlocal last_contract_refresh
+        now = datetime.now(timezone.utc)
+
+        # P0-1/P0-2: Sync Auto Trade state from Supabase every tick
+        if runtime.repo.enabled:
+            try:
+                await runtime.repo.hydrate_auto_trade_state(runtime.auto_trade)
+            except Exception:
+                logger.warning("Failed refreshing Auto Trade state from Supabase")
+
         if not settings.angel_configured:
             return
-        now = datetime.now(timezone.utc)
+
+        # P2-2: Refresh scrip master cache at most once per 6 hours (not every tick)
+        if last_contract_refresh is None or (now - last_contract_refresh) > timedelta(hours=6):
+            for m in PRIORITY_ORDER:
+                try:
+                    cached_contracts[m] = await runtime.angel.fetch_option_contracts(m)
+                except Exception:
+                    logger.warning("Scrip master refresh failed for %s", m)
+            last_contract_refresh = now
+
         for closed_bar in aggregator.flush_closed(now):
             market = _INDEX_TOKEN_TO_MARKET.get((closed_bar.exchange, closed_bar.token))
             if market:
-                pending_confirmed_bars[market] = closed_bar
+                _enqueue_bar(market, closed_bar)
 
         await _recover_gaps()
 
-        if not pending_confirmed_bars and runtime.broker.get_account("LIVE_PAPER").open_position is None:
-            return
+        # P1-5: Drain bars in strict chronological order across all markets
+        acct = runtime.broker.get_account("LIVE_PAPER")
+        prev_open_pos = acct.open_position
+        prev_txn_count = len(acct.transactions)
+        prev_trade_count = len(acct.trades)
 
-        bars_snapshot = dict(pending_confirmed_bars)
-        pending_confirmed_bars.clear()
+        all_timestamps = sorted({b.time for bars in pending_confirmed_bars.values() for b in bars})
+        fresh_ltps = aggregator.fresh_ltp_map(now, settings.quote_stale_seconds)
 
-        contracts_by_mkt = {}
-        for m in bars_snapshot:
-            try:
-                contracts_by_mkt[m] = await runtime.angel.fetch_option_contracts(m)
-            except Exception:
-                contracts_by_mkt[m] = []
+        decisions: List[Dict[str, object]] = []
+        if all_timestamps:
+            for ts in all_timestamps:
+                slice_map: Dict[str, OHLCVBar] = {}
+                for m, q in list(pending_confirmed_bars.items()):
+                    matching = [b for b in q if b.time == ts]
+                    if matching:
+                        slice_map[m] = matching[0]
+                        pending_confirmed_bars[m] = [b for b in q if b.time != ts]
+                        if not pending_confirmed_bars[m]:
+                            pending_confirmed_bars.pop(m, None)
+                decisions.extend(
+                    runtime.engine.process_confirmed_candles(
+                        confirmed_bars_by_market=slice_map,
+                        option_contracts_by_market=cached_contracts,
+                        option_ltp_map=fresh_ltps,
+                        now_utc=now,
+                    )
+                )
+        elif acct.open_position is not None:
+            decisions.extend(
+                runtime.engine.process_confirmed_candles(
+                    confirmed_bars_by_market={},
+                    option_contracts_by_market=cached_contracts,
+                    option_ltp_map=fresh_ltps,
+                    now_utc=now,
+                )
+            )
 
-        decisions = runtime.engine.process_confirmed_candles(
-            confirmed_bars_by_market=bars_snapshot,
-            option_contracts_by_market=contracts_by_mkt,
-            option_ltp_map=dict(aggregator.last_ltp),
-            now_utc=now,
-        )
-        if decisions and runtime.repo.enabled:
-            for sig in runtime.engine.last_signals.values():
+        if runtime.repo.enabled and (decisions or all_timestamps):
+            for m, sig in runtime.engine.last_signals.items():
                 await runtime.repo.persist_signal(sig, "LIVE_PAPER")
-            acct = runtime.broker.get_account("LIVE_PAPER")
-            await runtime.repo.persist_account(runtime.broker, "LIVE_PAPER")
+                await runtime.repo.persist_adapter_state(m, runtime.engine.adapters[m].dump_state_b64())
+            for dec in decisions:
+                await runtime.repo.persist_decision(dec, "LIVE_PAPER")
+
+            # P0-3: If a position was closed this tick, update the ORIGINAL row to CLOSED!
+            if prev_open_pos is not None and len(acct.trades) > prev_trade_count:
+                new_trades = acct.trades[: len(acct.trades) - prev_trade_count]
+                for tr in new_trades:
+                    await runtime.repo.persist_closed_trade(
+                        trade=tr,
+                        exchange=prev_open_pos.exchange,
+                        token=prev_open_pos.option_token,
+                        idempotency_key=prev_open_pos.idempotency_key,
+                        position_id=prev_open_pos.id,
+                    )
+
+            # Persist newly opened position (if any)
             if acct.open_position is not None:
                 await runtime.repo.persist_position(acct.open_position)
-            if acct.transactions:
-                await runtime.repo.persist_transaction(acct.transactions[-1])
+
+            # P1-15: Persist EVERY transaction emitted during this tick (never just [-1])
+            if len(acct.transactions) > prev_txn_count:
+                await runtime.repo.persist_transactions(acct.transactions[prev_txn_count:])
+
+            # P0-4: Only persists because hydrate_broker() set _hydrated = True
+            await runtime.repo.persist_account(runtime.broker, "LIVE_PAPER")
 
     scheduler = SevenSecondScheduler(
         tick_fn=engine_tick,
-        should_run_heavy_work=should_run_heavy_work,
+        should_run_heavy_work=lambda: True,  # P1-6: Always advance ApexPulse brain; orders gated inside engine
         heartbeat_fn=persist_heartbeat,
         interval_seconds=LOCKED_SCHEDULER_INTERVAL_SECONDS,
     )
@@ -163,6 +233,10 @@ async def main() -> None:
         for m in PRIORITY_ORDER:
             exch = MARKET_EXCHANGE[m]
             tokens_by_exch.setdefault(exch, []).append(MARKET_INDEX_TOKENS[m])
+        # P0-5: Also subscribe open position's option token if hydrated on restart
+        open_pos = runtime.broker.get_account("LIVE_PAPER").open_position
+        if open_pos is not None:
+            tokens_by_exch.setdefault(open_pos.exchange, []).append(open_pos.option_token)
 
         async def on_ws_message(msg: bytes | str) -> None:
             tick = parse_angel_ws_binary_tick(msg)
@@ -172,7 +246,7 @@ async def main() -> None:
             if confirmed is not None:
                 market = _INDEX_TOKEN_TO_MARKET.get((confirmed.exchange, confirmed.token))
                 if market:
-                    pending_confirmed_bars[market] = confirmed
+                    _enqueue_bar(market, confirmed)
 
         tasks.append(
             asyncio.create_task(

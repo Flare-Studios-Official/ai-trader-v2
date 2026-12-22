@@ -3,7 +3,8 @@ Angel One SmartAPI WebSocket Streaming 2.0 binary tick parser & 1-minute candle 
 
 Guarantees:
 - Parses official SmartAPI v2 little-endian binary frames (LTP mode=1, Quote mode=2, SnapQuote mode=3).
-- Rejects duplicate and out-of-order ticks deterministically.
+- Rejects duplicate, out-of-order, and late ticks for already-confirmed minutes (P1-7).
+- Keys LTP & timestamps by (exchange, token) to prevent cross-exchange token collisions (P1-8, P1-9).
 - Builds strict 1-minute UTC-aligned OHLCV candles from actual market ticks only (never synthesizes).
 - Emits a candle as CONFIRMED only once a tick arrives in a strictly newer minute OR flush_closed()
   is called after the minute boundary closes.
@@ -110,9 +111,10 @@ class MinuteCandleAggregator:
     Aggregates validated ticks into confirmed 1-minute OHLCV candles per (exchange, token).
 
     Enforces:
-    - Duplicate tick suppression (same token, exact timestamp, exact LTP)
+    - Duplicate tick suppression (same exchange, token, exact timestamp, exact LTP)
     - Out-of-order rejection (drops ticks older than the latest accepted tick)
-    - Emits confirmed bar strictly when the minute closes
+    - Late-tick guard (P1-7): drops ticks whose minute <= last confirmed minute epoch
+    - Exchange-keyed LTP & timestamp tracking (P1-8, P1-9)
     - Tracks gaps in minute epochs so REST backfill can recover missed minutes
     """
 
@@ -120,10 +122,25 @@ class MinuteCandleAggregator:
         self._working: Dict[Tuple[str, str], _WorkingBar] = {}
         self._last_tick_key: Dict[Tuple[str, str], Tuple[float, Decimal]] = {}
         self._last_confirmed_epoch: Dict[Tuple[str, str], int] = {}
-        self.last_ltp: Dict[str, Decimal] = {}
+        self.last_ltp_by_key: Dict[Tuple[str, str], Decimal] = {}
+        self.last_ltp_ts_by_key: Dict[Tuple[str, str], datetime] = {}
         self.duplicates_dropped: int = 0
         self.out_of_order_dropped: int = 0
+        self.late_ticks_dropped: int = 0
         self.gaps_detected: List[Tuple[str, str, int, int]] = []
+
+    def get_ltp_with_ts(self, exchange: str, token: str) -> Tuple[Optional[Decimal], Optional[datetime]]:
+        key = (exchange, token)
+        return self.last_ltp_by_key.get(key), self.last_ltp_ts_by_key.get(key)
+
+    def fresh_ltp_map(self, now_utc: datetime, max_age_seconds: int = 30) -> Dict[Tuple[str, str], Decimal]:
+        """Return only (exchange, token) LTPs whose last tick age <= max_age_seconds."""
+        fresh: Dict[Tuple[str, str], Decimal] = {}
+        for key, price in self.last_ltp_by_key.items():
+            ts = self.last_ltp_ts_by_key.get(key)
+            if ts is not None and (now_utc - ts).total_seconds() <= max_age_seconds:
+                fresh[key] = price
+        return fresh
 
     def ingest_tick(self, tick: ParsedTick) -> Optional[OHLCVBar]:
         """
@@ -132,6 +149,13 @@ class MinuteCandleAggregator:
         """
         key = (tick.exchange, tick.token)
         ts_float = tick.exchange_ts.timestamp()
+        minute_epoch = int(ts_float) - (int(ts_float) % 60)
+
+        # P1-7: Never reopen an already-flushed / confirmed minute on a late tick.
+        last_done = self._last_confirmed_epoch.get(key)
+        if last_done is not None and minute_epoch <= last_done:
+            self.late_ticks_dropped += 1
+            return None
 
         prev = self._last_tick_key.get(key)
         if prev is not None:
@@ -144,9 +168,9 @@ class MinuteCandleAggregator:
                 return None
 
         self._last_tick_key[key] = (ts_float, tick.ltp)
-        self.last_ltp[tick.token] = tick.ltp
+        self.last_ltp_by_key[key] = tick.ltp
+        self.last_ltp_ts_by_key[key] = tick.exchange_ts
 
-        minute_epoch = int(ts_float) - (int(ts_float) % 60)
         current = self._working.get(key)
 
         if current is None:

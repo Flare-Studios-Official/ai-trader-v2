@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Dict, List, Optional
 
-from app.calendar.exchange_calendar import IST, ExchangeCalendar
+from app.calendar.exchange_calendar import IST, MARKET_OPTION_EXCHANGE, ExchangeCalendar
 from app.config import PRIORITY_ORDER
 from app.instruments.resolver import select_near_atm_option_contract
 from app.market_data.models import OHLCVBar, OptionContract
@@ -33,10 +33,12 @@ class LivePaperTradingEngine:
         calendar: ExchangeCalendar,
         broker: PaperBroker,
         auto_trade: AutoTradeManager,
+        entry_cutoff_seconds: int = 0,
     ) -> None:
         self.calendar = calendar
         self.broker = broker
         self.auto_trade = auto_trade
+        self.entry_cutoff_seconds = entry_cutoff_seconds
         self.adapters: Dict[str, ApexPulseAdapter] = {
             m: ApexPulseAdapter(market=m, account_mode="LIVE_PAPER", htf_mode="realtime")
             for m in PRIORITY_ORDER
@@ -44,6 +46,18 @@ class LivePaperTradingEngine:
         self.last_processed_candle: Dict[str, int] = {}
         self.last_signals: Dict[str, StrategySignal] = {}
         self.decision_log: List[Dict[str, object]] = []
+
+    @staticmethod
+    def _lookup_ltp(
+        option_ltp_map: Dict[object, Decimal],
+        exchange: str,
+        token: str,
+    ) -> Optional[Decimal]:
+        """Support exchange-keyed `(exchange, token)` map (P1-8) with plain token fallback."""
+        val = option_ltp_map.get((exchange, token))
+        if val is not None:
+            return val
+        return option_ltp_map.get(token)
 
     def process_confirmed_candles(
         self,
@@ -75,7 +89,9 @@ class LivePaperTradingEngine:
 
         if acct.open_position is not None and (force_close_window or is_overnight):
             pos = acct.open_position
-            exit_px = option_ltp_map.get(pos.option_token, pos.current_price)
+            exit_px = self._lookup_ltp(option_ltp_map, pos.exchange, pos.option_token)
+            if exit_px is None or exit_px <= 0:
+                exit_px = pos.current_price
             trade, status = self.broker.close_position(
                 account_mode="LIVE_PAPER",
                 exit_price=exit_px,
@@ -83,64 +99,89 @@ class LivePaperTradingEngine:
                 force_closed=True,
                 exit_time_utc=now.isoformat(),
             )
-            decisions.append({"event": "FORCE_CLOSE", "status": status, "trade_id": trade.id if trade else None})
-            return decisions
+            decisions.append({"event": "FORCE_CLOSE", "status": status, "market": pos.market, "trade_id": trade.id if trade else None})
+            # P1-3: DO NOT return before step 3 — still advance ApexPulse adapters on confirmed bars!
 
         # 2. Update mark-to-market price for open position if fresh quote exists
         if acct.open_position is not None:
-            fresh_ltp = option_ltp_map.get(acct.open_position.option_token)
+            fresh_ltp = self._lookup_ltp(option_ltp_map, acct.open_position.exchange, acct.open_position.option_token)
             if fresh_ltp is not None and fresh_ltp > 0:
                 acct.open_position.current_price = fresh_ltp
                 acct.open_position.updated_at = now.isoformat()
 
-        # 3. Run ApexPulse brain for each market with a new confirmed candle
+        # 3. Run ApexPulse brain for each market with a new confirmed candle (P1-4 per-market isolation!)
         pending_entries: List[StrategySignal] = []
         for market in PRIORITY_ORDER:
             bar = confirmed_bars_by_market.get(market)
             if bar is None:
                 continue
-            if self.last_processed_candle.get(market) == bar.time:
+            if self.last_processed_candle.get(market) is not None and bar.time <= self.last_processed_candle[market]:
                 continue
 
-            sig = self.adapters[market].process_bar(bar, confirmed=True)
+            try:
+                sig = self.adapters[market].process_bar(bar, confirmed=True)
+            except Exception as exc:
+                logger.warning("Adapter error for %s at %s: %s", market, bar.time, exc)
+                decisions.append({"event": "BAR_ERROR", "market": market, "reason": str(exc), "candle_epoch": bar.time})
+                continue
+
             self.last_processed_candle[market] = bar.time
             self.last_signals[market] = sig
 
             if sig.action not in ("BUY", "SELL"):
                 continue
 
-            # If existing open position is in the SAME market and gets an OPPOSITE signal -> close it first
+            # If existing open position is in the SAME market and gets an OPPOSITE signal -> close it first (Solution 2 / M2)
             if (
                 acct.open_position is not None
                 and acct.open_position.market == market
                 and acct.open_position.option_type != sig.option_type
             ):
-                exit_px = option_ltp_map.get(acct.open_position.option_token)
-                if exit_px is not None and exit_px > 0:
-                    trade, status = self.broker.close_position(
-                        account_mode="LIVE_PAPER",
-                        exit_price=exit_px,
-                        exit_reason=f"OPPOSITE_SIGNAL_{sig.action}",
-                        force_closed=False,
-                        exit_time_utc=now.isoformat(),
-                    )
+                exit_px = self._lookup_ltp(option_ltp_map, acct.open_position.exchange, acct.open_position.option_token)
+                if exit_px is None or exit_px <= 0:
                     decisions.append(
                         {
-                            "event": "OPPOSITE_EXIT",
+                            "event": "REVERSAL_EXIT_UNPRICED",
                             "market": market,
-                            "status": status,
-                            "trade_id": trade.id if trade else None,
+                            "action": sig.action,
+                            "reason": "NO_FRESH_OPTION_PRICE",
                         }
                     )
+                    continue
+                trade, status = self.broker.close_position(
+                    account_mode="LIVE_PAPER",
+                    exit_price=exit_px,
+                    exit_reason=f"OPPOSITE_SIGNAL_{sig.action}",
+                    force_closed=False,
+                    exit_time_utc=now.isoformat(),
+                )
+                decisions.append(
+                    {
+                        "event": "OPPOSITE_EXIT",
+                        "market": market,
+                        "status": status,
+                        "trade_id": trade.id if trade else None,
+                    }
+                )
 
             pending_entries.append(sig)
 
         # 4. Evaluate new entries strictly in NIFTY > SENSEX > BANKNIFTY > BANKEX priority
         eligible = set(self.auto_trade.eligible_markets_for_tick(now))
+        _, force_close_utc, _ = self.calendar.session_bounds_utc(now.astimezone(IST).date())
+        cutoff_active = (
+            self.entry_cutoff_seconds > 0
+            and (force_close_utc - now).total_seconds() <= self.entry_cutoff_seconds
+        )
         for sig in pending_entries:
             if force_close_window:
                 decisions.append(
                     {"event": "SIGNAL_SKIPPED", "market": sig.market, "action": sig.action, "reason": "FORCE_CLOSE_WINDOW_ACTIVE"}
+                )
+                continue
+            if cutoff_active:
+                decisions.append(
+                    {"event": "SIGNAL_SKIPPED", "market": sig.market, "action": sig.action, "reason": "ENTRY_CUTOFF"}
                 )
                 continue
             if not self.auto_trade.state.enabled:
@@ -173,7 +214,8 @@ class LivePaperTradingEngine:
                 )
                 continue
 
-            opt_price = option_ltp_map.get(contract.token)
+            opt_exch = MARKET_OPTION_EXCHANGE.get(sig.market, contract.exchange)
+            opt_price = self._lookup_ltp(option_ltp_map, opt_exch, contract.token)
             if opt_price is None or opt_price <= 0:
                 decisions.append(
                     {"event": "SIGNAL_SKIPPED", "market": sig.market, "action": sig.action, "reason": "NO_REAL_OPTION_PRICE"}
