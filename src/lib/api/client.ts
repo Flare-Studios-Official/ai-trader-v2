@@ -322,13 +322,13 @@ export class DisconnectedApiProvider implements TradingApiProvider {
     throw createBackendUnavailableError('GET /api/v1/signals');
   }
   async getOpenPosition(): Promise<Position | null> {
-    return null;
+    throw createBackendUnavailableError('GET /api/v1/positions/open');
   }
   async getTrades(): Promise<Trade[]> {
-    return [];
+    throw createBackendUnavailableError('GET /api/v1/trades');
   }
   async getTransactions(): Promise<Transaction[]> {
-    return [];
+    throw createBackendUnavailableError('GET /api/v1/transactions');
   }
   async getAnalytics(): Promise<AnalyticsSnapshot> {
     throw createBackendUnavailableError('GET /api/v1/analytics');
@@ -381,10 +381,10 @@ export class DisconnectedApiProvider implements TradingApiProvider {
     throw createBackendUnavailableError('POST /api/v1/replay/start');
   }
   async getCurrentReplay(): Promise<ReplaySession | null> {
-    return null;
+    throw createBackendUnavailableError('GET /api/v1/replay/current');
   }
   async getReplayHistory(): Promise<ReplayHistoryItem[]> {
-    return [];
+    throw createBackendUnavailableError('GET /api/v1/replay/history');
   }
   async getReplayDetail(): Promise<ReplaySession> {
     throw createBackendUnavailableError('GET /api/v1/replay/{sessionId}');
