@@ -9,14 +9,20 @@ from typing import Dict, List, Optional
 from app.calendar.exchange_calendar import ExchangeCalendar
 from app.config import (
     DEFAULT_REPLAY_SCHEDULE_IST,
+    LOCKED_SIZING_POLICY,
     LOCKED_STARTING_CAPITAL_INR,
+    PRIMARY_STRATEGY_ID,
+    PRIMARY_STRATEGY_TIMEFRAME,
+    PRIMARY_STRATEGY_VERSION,
     PRIORITY_ORDER,
 )
 from app.instruments.resolver import select_near_atm_option_contract
+from app.market_data.candles_15m import FifteenMinuteCandleAggregator, aggregate_1m_to_15m_bars
 from app.market_data.models import OHLCVBar, OptionContract
 from app.market_data.validator import validate_and_clean_candles
 from app.paper_broker.broker import PaperBroker, PaperTrade
 from app.strategy.adapter import ApexPulseAdapter
+from app.strategy.donchian import Donchian10x15mBrain
 
 TWO_DP = Decimal("0.01")
 MAX_FILL_GAP_SECONDS = 120  # Actual option candle must exist within 2 minutes; never synthetic.
@@ -124,7 +130,8 @@ class FullReplayEngine:
 
     Strict integrity guarantees:
     - Uses ONLY the latest completed exchange trading session (calendar-aware).
-    - Runs the EXACT SAME ApexPulse V13 Python brain as Live Paper.
+    - Runs the active primary brain (DONCHIAN_10_15M on completed 15m candles by default;
+      APEXPULSE_V13 selectable for research comparison).
     - Uses ONLY actual historical option-contract 1m candles (NEVER synthesizes or estimates).
     - Missing required historical option data marks the market and overall session
       INCOMPLETE or BLOCKED — NEVER COMPLETED.
@@ -140,6 +147,8 @@ class FullReplayEngine:
         scheduled_for_ist: str = DEFAULT_REPLAY_SCHEDULE_IST,
         fill_on_next_bar: bool = True,
         entry_cutoff_seconds: int = 0,
+        strategy_id: str = PRIMARY_STRATEGY_ID,
+        sizing_policy: str = LOCKED_SIZING_POLICY,
     ) -> None:
         self.calendar = calendar
         self.min_coverage_pct = min_coverage_pct
@@ -147,6 +156,14 @@ class FullReplayEngine:
         self.scheduled_for_ist = scheduled_for_ist
         self.fill_on_next_bar = fill_on_next_bar
         self.entry_cutoff_seconds = entry_cutoff_seconds
+        self.strategy_id = strategy_id
+        self.sizing_policy = sizing_policy
+        self.strategy_version = (
+            PRIMARY_STRATEGY_VERSION if strategy_id == "DONCHIAN_10_15M" else "apexpulse-v13.1m"
+        )
+        self.strategy_timeframe = (
+            PRIMARY_STRATEGY_TIMEFRAME if strategy_id == "DONCHIAN_10_15M" else "1m"
+        )
         self.sessions: Dict[str, ReplaySessionRecord] = {}
         self.reports: Dict[str, ReplayReportRecord] = {}
         self.history_order: List[str] = []
@@ -176,10 +193,10 @@ class FullReplayEngine:
         force_close_epoch = int(force_close_utc.timestamp())
 
         session_id = f"rpl-{target_day.strftime('%Y%m%d')}-{uuid.uuid4().hex[:8]}"
-        session_key = f"REPLAY:{trading_date_str}:apexpulse-v13.1m"
+        session_key = f"REPLAY:{trading_date_str}:{self.strategy_version}"
 
         # Strictly isolated REPLAY broker instance
-        replay_broker = PaperBroker()
+        replay_broker = PaperBroker(sizing_policy=self.sizing_policy)
         replay_broker.reset_replay_account()
         replay_acct = replay_broker.get_account("REPLAY")
 
@@ -229,22 +246,38 @@ class FullReplayEngine:
                     provider_errors=p_errs,
                 )
 
-        # Build chronological simulation per market using EXACT SAME ApexPulse brain
+        # Build chronological simulation per market using active strategy brain
         # Respect one-position-at-a-time strictly chronologically across all 4 markets!
-        adapters: Dict[str, ApexPulseAdapter] = {
-            m: ApexPulseAdapter(market=m, account_mode="REPLAY", htf_mode="tv_historical")
-            for m in PRIORITY_ORDER
-        }
-        # Feed warmup candles (strictly prior to session open — zero lookahead)
-        for market in PRIORITY_ORDER:
-            warmup = sorted(
-                (warmup_bars_by_market or {}).get(market, []),
-                key=lambda b: b.time,
-            )
+        if self.strategy_id == "DONCHIAN_10_15M":
+            adapters: Dict[str, object] = {
+                m: Donchian10x15mBrain(market=m, account_mode="REPLAY")
+                for m in PRIORITY_ORDER
+            }
+            agg_15m = FifteenMinuteCandleAggregator()
+            # Feed warmup candles aggregated to exact 15m buckets (strictly prior to session open)
             open_epoch = int(open_utc.timestamp())
-            for wb in warmup:
-                if wb.time < open_epoch:
-                    adapters[market].process_bar(wb, confirmed=True)
+            for market in PRIORITY_ORDER:
+                warmup = [
+                    wb for wb in sorted((warmup_bars_by_market or {}).get(market, []), key=lambda b: b.time)
+                    if wb.time < open_epoch
+                ]
+                for wb15 in aggregate_1m_to_15m_bars(warmup):
+                    adapters[market].process_bar(wb15, confirmed=True)
+        else:
+            adapters = {
+                m: ApexPulseAdapter(market=m, account_mode="REPLAY", htf_mode="tv_historical")
+                for m in PRIORITY_ORDER
+            }
+            agg_15m = None
+            open_epoch = int(open_utc.timestamp())
+            for market in PRIORITY_ORDER:
+                warmup = sorted(
+                    (warmup_bars_by_market or {}).get(market, []),
+                    key=lambda b: b.time,
+                )
+                for wb in warmup:
+                    if wb.time < open_epoch:
+                        adapters[market].process_bar(wb, confirmed=True)
 
         # Index all session bars by timestamp across all 4 markets
         bars_by_ts: Dict[int, Dict[str, OHLCVBar]] = {}
@@ -303,11 +336,16 @@ class FullReplayEngine:
                         replay_session_id=session_id,
                     )
                     equity_curve.append(replay_acct.current_balance)
-                # P1-3: Still advance ApexPulse adapters during 15:20-15:29 IST; only gate new entries.
+                # P1-3: Still advance strategy adapters during 15:20-15:29 IST; only gate new entries.
                 for market in PRIORITY_ORDER:
                     bar = slice_bars.get(market)
                     if bar is not None:
-                        adapters[market].process_bar(bar, confirmed=True)
+                        if agg_15m is not None:
+                            closed_15m = agg_15m.ingest_confirmed_1m(market, bar)
+                            if closed_15m is not None:
+                                adapters[market].process_bar(closed_15m, confirmed=True)
+                        else:
+                            adapters[market].process_bar(bar, confirmed=True)
                 continue
 
             # Update mark-to-market on open position if actual candle exists
@@ -322,7 +360,13 @@ class FullReplayEngine:
                 bar = slice_bars.get(market)
                 if bar is None:
                     continue
-                sig = adapters[market].process_bar(bar, confirmed=True)
+                if agg_15m is not None:
+                    closed_15m = agg_15m.ingest_confirmed_1m(market, bar)
+                    if closed_15m is None:
+                        continue
+                    sig = adapters[market].process_bar(closed_15m, confirmed=True)
+                else:
+                    sig = adapters[market].process_bar(bar, confirmed=True)
                 if sig.action not in ("BUY", "SELL"):
                     continue
                 market_signals_count[market] += 1
@@ -485,7 +529,7 @@ class FullReplayEngine:
                 m_state = "COMPLETED"
                 dq.status = "VERIFIED_ACTUAL"
                 dq.option_data_verified = True
-                m_msg = "Verified underlying 1m session; zero ApexPulse flip signals emitted."
+                m_msg = f"Verified underlying 1m session; zero {self.strategy_id} signals emitted."
             elif (
                 market_blocked_by_priority[market] == market_signals_count[market]
                 and not market_opt_attempted[market]
@@ -608,9 +652,9 @@ class FullReplayEngine:
             market_results=market_results,
             trades=list(replay_acct.trades),
             execution_assumptions=[
-                "Strategy: ApexPulse V13 (1m) exact vendored Python engine — zero extra veto filters.",
+                f"Strategy: {self.strategy_id} ({self.strategy_version}, {self.strategy_timeframe} completed candles).",
+                f"Sizing policy: {self.sizing_policy} (whole lots only; ₹30,000 starting capital, ₹5,000 reserved).",
                 f"Slippage assumption: {self.slippage_bps} bps conservative fill on actual option candles (no bid/ask history).",
-                "Whole-lot sizing only; ₹30,000 starting capital with ₹5,000 reserved capital.",
                 "Fee schedule: IN_OPT_2025_V1 (Decimal-exact Indian F&O charges).",
                 "Strict prohibition: ZERO synthetic or interpolated option prices used.",
                 "Force-close: 15:20 IST (no overnight positions).",
