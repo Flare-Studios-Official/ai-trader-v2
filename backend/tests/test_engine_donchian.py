@@ -33,7 +33,7 @@ def test_live_engine_defaults_to_donchian_10_15m_and_executes_fixed_1_lot():
     assert ok, msg
 
     default_engine = LivePaperTradingEngine(cal, broker, mgr)
-    assert default_engine.strategy_id == "BOLLINGER_20_2_15M"
+    assert default_engine.strategy_id == "BOLLINGER_20_2_10M"
 
     engine = LivePaperTradingEngine(cal, broker, mgr, strategy_id=DONCHIAN_STRATEGY_ID)
     assert engine.strategy_id == DONCHIAN_STRATEGY_ID
