@@ -12,17 +12,33 @@ from app.config import (
     LOCKED_SIZING_POLICY,
     LOCKED_STARTING_CAPITAL_INR,
     PRIMARY_STRATEGY_ID,
-    PRIMARY_STRATEGY_TIMEFRAME,
-    PRIMARY_STRATEGY_VERSION,
     PRIORITY_ORDER,
 )
 from app.instruments.resolver import select_near_atm_option_contract
+from app.market_data.candles_10m import TenMinuteCandleAggregator, aggregate_1m_to_10m_bars
 from app.market_data.candles_15m import FifteenMinuteCandleAggregator, aggregate_1m_to_15m_bars
 from app.market_data.models import OHLCVBar, OptionContract
 from app.market_data.validator import validate_and_clean_candles
 from app.paper_broker.broker import PaperBroker, PaperTrade
 from app.strategy.adapter import ApexPulseAdapter
-from app.strategy.donchian import Donchian10x15mBrain
+from app.strategy.bollinger import (
+    BOLLINGER_STRATEGY_ID,
+    BOLLINGER_STRATEGY_VERSION,
+    BOLLINGER_TIMEFRAME,
+    Bollinger20x2x15mBrain,
+)
+from app.strategy.bollinger_10m import (
+    BOLLINGER_10M_STRATEGY_ID,
+    BOLLINGER_10M_STRATEGY_VERSION,
+    BOLLINGER_10M_TIMEFRAME,
+    Bollinger20x2x10mBrain,
+)
+from app.strategy.donchian import (
+    DONCHIAN_STRATEGY_ID,
+    DONCHIAN_STRATEGY_VERSION,
+    DONCHIAN_TIMEFRAME,
+    Donchian10x15mBrain,
+)
 
 TWO_DP = Decimal("0.01")
 MAX_FILL_GAP_SECONDS = 120  # Actual option candle must exist within 2 minutes; never synthetic.
@@ -130,8 +146,7 @@ class FullReplayEngine:
 
     Strict integrity guarantees:
     - Uses ONLY the latest completed exchange trading session (calendar-aware).
-    - Runs the active primary brain (DONCHIAN_10_15M on completed 15m candles by default;
-      APEXPULSE_V13 selectable for research comparison).
+    - Runs the EXACT SAME ApexPulse V13 Python brain as Live Paper.
     - Uses ONLY actual historical option-contract 1m candles (NEVER synthesizes or estimates).
     - Missing required historical option data marks the market and overall session
       INCOMPLETE or BLOCKED — NEVER COMPLETED.
@@ -158,12 +173,18 @@ class FullReplayEngine:
         self.entry_cutoff_seconds = entry_cutoff_seconds
         self.strategy_id = strategy_id
         self.sizing_policy = sizing_policy
-        self.strategy_version = (
-            PRIMARY_STRATEGY_VERSION if strategy_id == "DONCHIAN_10_15M" else "apexpulse-v13.1m"
-        )
-        self.strategy_timeframe = (
-            PRIMARY_STRATEGY_TIMEFRAME if strategy_id == "DONCHIAN_10_15M" else "1m"
-        )
+        if strategy_id == BOLLINGER_10M_STRATEGY_ID:
+            self.strategy_version = BOLLINGER_10M_STRATEGY_VERSION
+            self.strategy_timeframe = BOLLINGER_10M_TIMEFRAME
+        elif strategy_id == BOLLINGER_STRATEGY_ID:
+            self.strategy_version = BOLLINGER_STRATEGY_VERSION
+            self.strategy_timeframe = BOLLINGER_TIMEFRAME
+        elif strategy_id == DONCHIAN_STRATEGY_ID:
+            self.strategy_version = DONCHIAN_STRATEGY_VERSION
+            self.strategy_timeframe = DONCHIAN_TIMEFRAME
+        else:
+            self.strategy_version = "apexpulse-v13.1m"
+            self.strategy_timeframe = "1m"
         self.sessions: Dict[str, ReplaySessionRecord] = {}
         self.reports: Dict[str, ReplayReportRecord] = {}
         self.history_order: List[str] = []
@@ -248,9 +269,25 @@ class FullReplayEngine:
 
         # Build chronological simulation per market using active strategy brain
         # Respect one-position-at-a-time strictly chronologically across all 4 markets!
-        if self.strategy_id == "DONCHIAN_10_15M":
+        if self.strategy_id == BOLLINGER_10M_STRATEGY_ID:
             adapters: Dict[str, object] = {
-                m: Donchian10x15mBrain(market=m, account_mode="REPLAY")
+                m: Bollinger20x2x10mBrain(market=m, account_mode="REPLAY")
+                for m in PRIORITY_ORDER
+            }
+            agg_15m: Optional[object] = TenMinuteCandleAggregator()
+            # Feed warmup candles aggregated to exact 10m buckets (strictly prior to session open)
+            open_epoch = int(open_utc.timestamp())
+            for market in PRIORITY_ORDER:
+                warmup = [
+                    wb for wb in sorted((warmup_bars_by_market or {}).get(market, []), key=lambda b: b.time)
+                    if wb.time < open_epoch
+                ]
+                for wb10 in aggregate_1m_to_10m_bars(warmup):
+                    adapters[market].process_bar(wb10, confirmed=True)
+        elif self.strategy_id in (BOLLINGER_STRATEGY_ID, DONCHIAN_STRATEGY_ID):
+            brain_cls = Bollinger20x2x15mBrain if self.strategy_id == BOLLINGER_STRATEGY_ID else Donchian10x15mBrain
+            adapters: Dict[str, object] = {
+                m: brain_cls(market=m, account_mode="REPLAY")
                 for m in PRIORITY_ORDER
             }
             agg_15m = FifteenMinuteCandleAggregator()
@@ -529,7 +566,7 @@ class FullReplayEngine:
                 m_state = "COMPLETED"
                 dq.status = "VERIFIED_ACTUAL"
                 dq.option_data_verified = True
-                m_msg = f"Verified underlying 1m session; zero {self.strategy_id} signals emitted."
+                m_msg = "Verified underlying 1m session; zero ApexPulse flip signals emitted."
             elif (
                 market_blocked_by_priority[market] == market_signals_count[market]
                 and not market_opt_attempted[market]
