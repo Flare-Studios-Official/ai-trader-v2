@@ -32,7 +32,10 @@ def test_live_engine_defaults_to_donchian_10_15m_and_executes_fixed_1_lot():
     ok, msg, _ = mgr.enable(policy="SINGLE_MARKET", selected_market="NIFTY", now_utc=start_now)
     assert ok, msg
 
-    engine = LivePaperTradingEngine(cal, broker, mgr)
+    default_engine = LivePaperTradingEngine(cal, broker, mgr)
+    assert default_engine.strategy_id == "BOLLINGER_20_2_15M"
+
+    engine = LivePaperTradingEngine(cal, broker, mgr, strategy_id=DONCHIAN_STRATEGY_ID)
     assert engine.strategy_id == DONCHIAN_STRATEGY_ID
     assert engine.strategy_version == DONCHIAN_STRATEGY_VERSION
     assert engine.strategy_timeframe == DONCHIAN_TIMEFRAME

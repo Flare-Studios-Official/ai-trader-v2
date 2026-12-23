@@ -23,7 +23,10 @@ def _bar(ts_utc: datetime, o: float, h: float, lo: float, c: float) -> OHLCVBar:
 
 def test_replay_engine_defaults_to_donchian_10_15m_and_reports_version():
     cal = ExchangeCalendar()
-    engine = FullReplayEngine(calendar=cal)
+    default_engine = FullReplayEngine(calendar=cal)
+    assert default_engine.strategy_id == "BOLLINGER_20_2_15M"
+
+    engine = FullReplayEngine(calendar=cal, strategy_id=DONCHIAN_STRATEGY_ID)
     assert engine.strategy_id == DONCHIAN_STRATEGY_ID
     assert engine.strategy_version == DONCHIAN_STRATEGY_VERSION
     assert engine.strategy_timeframe == DONCHIAN_TIMEFRAME
