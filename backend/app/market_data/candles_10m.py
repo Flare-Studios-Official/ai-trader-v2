@@ -4,7 +4,7 @@ Strict IST-aligned 10-minute candle aggregator for AI Trader V2 (BOLLINGER_20_2_
 Guarantees:
 - Buckets align strictly to NSE/BSE regular open `09:15 IST`:
   [09:15..09:24], [09:25..09:34], ..., [15:15..15:24], [15:25..15:29] (37 buckets/session).
-- Rejects pre-market (<09:15 IST) and duplicate 1m candles without corrupting OHLCV.
+- Rejects pre-market (<09:15 IST), post-market (>15:29 IST), and duplicate 1m candles without corrupting OHLCV.
 - Emits a 10m candle ONLY once its 10-minute window has strictly closed (never incomplete).
 - Candle timestamp = final 1m candle timestamp inside the bucket (strictly zero lookahead).
 - Tracks missing 1m bars inside every bucket (never synthesizes or forward-fills).
@@ -21,6 +21,7 @@ from app.calendar.exchange_calendar import IST
 from app.market_data.models import OHLCVBar
 
 SESSION_OPEN_MINUTES_IST = 9 * 60 + 15  # 09:15 IST
+SESSION_CLOSE_MINUTES_IST = 15 * 60 + 29  # 15:29 IST (last regular-session 1m bar)
 BUCKET_MINUTES = 10
 BUCKET_SECONDS = BUCKET_MINUTES * 60
 
@@ -28,13 +29,13 @@ BUCKET_SECONDS = BUCKET_MINUTES * 60
 def bucket_key_10m_ist(bar_ts_utc: datetime) -> Optional[Tuple[str, int]]:
     """
     Map a 1m bar timestamp to `(ist_date_str, bucket_index)` anchored at 09:15 IST.
-    Returns None for bars strictly before 09:15 IST.
+    Returns None for bars strictly before 09:15 IST or after 15:29 IST (excludes post-market auction bars).
     """
     dt = bar_ts_utc.astimezone(IST)
-    mins_from_open = (dt.hour * 60 + dt.minute) - SESSION_OPEN_MINUTES_IST
-    if mins_from_open < 0:
+    mins_of_day = dt.hour * 60 + dt.minute
+    if mins_of_day < SESSION_OPEN_MINUTES_IST or mins_of_day > SESSION_CLOSE_MINUTES_IST:
         return None
-    return dt.strftime("%Y-%m-%d"), mins_from_open // BUCKET_MINUTES
+    return dt.strftime("%Y-%m-%d"), (mins_of_day - SESSION_OPEN_MINUTES_IST) // BUCKET_MINUTES
 
 
 def bucket_end_epoch_10m(ist_date_str: str, bucket_index: int) -> int:
@@ -140,6 +141,7 @@ class TenMinuteCandleAggregator:
         self.duplicates_dropped: int = 0
         self.late_bars_dropped: int = 0
         self.pre_open_dropped: int = 0
+        self.post_close_dropped: int = 0
         self.last_info: Dict[str, Aggregated10mInfo] = {}
 
     def ingest_confirmed_1m(self, market: str, bar: OHLCVBar) -> Optional[OHLCVBar]:
@@ -149,7 +151,11 @@ class TenMinuteCandleAggregator:
         """
         bkey = bucket_key_10m_ist(bar.timestamp)
         if bkey is None:
-            self.pre_open_dropped += 1
+            dt = bar.timestamp.astimezone(IST)
+            if dt.hour * 60 + dt.minute > SESSION_CLOSE_MINUTES_IST:
+                self.post_close_dropped += 1
+            else:
+                self.pre_open_dropped += 1
             return None
 
         last_key = self._last_emitted_key.get(market)
