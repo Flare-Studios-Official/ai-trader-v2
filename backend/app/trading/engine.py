@@ -8,15 +8,30 @@ from typing import Dict, List, Optional
 from app.calendar.exchange_calendar import IST, MARKET_OPTION_EXCHANGE, ExchangeCalendar
 from app.config import (
     PRIMARY_STRATEGY_ID,
-    PRIMARY_STRATEGY_TIMEFRAME,
-    PRIMARY_STRATEGY_VERSION,
     PRIORITY_ORDER,
 )
 from app.instruments.resolver import select_near_atm_option_contract
 from app.market_data.models import OHLCVBar, OptionContract
 from app.paper_broker.broker import PaperBroker
 from app.strategy.adapter import ApexPulseAdapter, StrategySignal
-from app.strategy.donchian import Donchian10x15mBrain
+from app.strategy.bollinger import (
+    BOLLINGER_STRATEGY_ID,
+    BOLLINGER_STRATEGY_VERSION,
+    BOLLINGER_TIMEFRAME,
+    Bollinger20x2x15mBrain,
+)
+from app.strategy.bollinger_10m import (
+    BOLLINGER_10M_STRATEGY_ID,
+    BOLLINGER_10M_STRATEGY_VERSION,
+    BOLLINGER_10M_TIMEFRAME,
+    Bollinger20x2x10mBrain,
+)
+from app.strategy.donchian import (
+    DONCHIAN_STRATEGY_ID,
+    DONCHIAN_STRATEGY_VERSION,
+    DONCHIAN_TIMEFRAME,
+    Donchian10x15mBrain,
+)
 from app.trading.auto_trade import AutoTradeManager
 
 logger = logging.getLogger(__name__)
@@ -47,10 +62,24 @@ class LivePaperTradingEngine:
         self.auto_trade = auto_trade
         self.entry_cutoff_seconds = entry_cutoff_seconds
         self.strategy_id = strategy_id
-        if strategy_id == "DONCHIAN_10_15M":
-            self.strategy_version = PRIMARY_STRATEGY_VERSION
-            self.strategy_timeframe = PRIMARY_STRATEGY_TIMEFRAME
+        if strategy_id == BOLLINGER_10M_STRATEGY_ID:
+            self.strategy_version = BOLLINGER_10M_STRATEGY_VERSION
+            self.strategy_timeframe = BOLLINGER_10M_TIMEFRAME
             self.adapters: Dict[str, object] = {
+                m: Bollinger20x2x10mBrain(market=m, account_mode="LIVE_PAPER")
+                for m in PRIORITY_ORDER
+            }
+        elif strategy_id == BOLLINGER_STRATEGY_ID:
+            self.strategy_version = BOLLINGER_STRATEGY_VERSION
+            self.strategy_timeframe = BOLLINGER_TIMEFRAME
+            self.adapters = {
+                m: Bollinger20x2x15mBrain(market=m, account_mode="LIVE_PAPER")
+                for m in PRIORITY_ORDER
+            }
+        elif strategy_id == DONCHIAN_STRATEGY_ID:
+            self.strategy_version = DONCHIAN_STRATEGY_VERSION
+            self.strategy_timeframe = DONCHIAN_TIMEFRAME
+            self.adapters = {
                 m: Donchian10x15mBrain(market=m, account_mode="LIVE_PAPER")
                 for m in PRIORITY_ORDER
             }
