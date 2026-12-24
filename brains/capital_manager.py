@@ -46,15 +46,19 @@ class CapitalManager:
         starting_capital: Decimal = Decimal("30000.00"),
         protected_reserve: Decimal = Decimal("0.00"),
         fee_schedule: FeeSchedule = FEE_IN_OPT_2026_V1,
+        reserve_pct: Decimal = Decimal("0.00"),
     ) -> None:
         self.starting_capital = _q2(starting_capital)
         self.balance = _q2(starting_capital)
         self.protected_reserve = _q2(protected_reserve)
+        self.reserve_pct = reserve_pct
         self.fee_schedule = fee_schedule
         self.lock = SharedPositionLock()
 
     def available_capital(self) -> Decimal:
-        return max(Decimal("0.00"), self.balance - self.protected_reserve)
+        pct_reserve = _q2(self.balance * self.reserve_pct) if self.reserve_pct > 0 else Decimal("0.00")
+        eff_reserve = max(self.protected_reserve, pct_reserve)
+        return max(Decimal("0.00"), self.balance - eff_reserve)
 
     def calculate_whole_lots(
         self,
@@ -72,9 +76,10 @@ class CapitalManager:
             approx = min(approx, max_lots)
         for lots in range(approx, 0, -1):
             qty = lots * lot_size
-            chg = calculate_option_charges(entry_px, qty, "BUY", exchange, self.fee_schedule).total
-            if _q2(entry_px * Decimal(qty)) + chg <= avail:
-                return lots, chg
+            buy_chg = calculate_option_charges(entry_px, qty, "BUY", exchange, self.fee_schedule).total
+            sell_chg_est = calculate_option_charges(entry_px, qty, "SELL", exchange, self.fee_schedule).total
+            if _q2(entry_px * Decimal(qty)) + buy_chg + sell_chg_est <= avail:
+                return lots, buy_chg
         return 0, Decimal("0.00")
 
     def apply_realized_pnl(self, net_pnl: Decimal) -> Decimal:

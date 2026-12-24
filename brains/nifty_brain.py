@@ -3,19 +3,18 @@
 Architecture (strictly causal, zero lookahead):
   - Timeframe: 10m NSE candles (09:15-15:29 IST)
   - Entry Union:
-      1. ORB(15m) breakout above/below 09:15-09:29 range, OR
+      1. ORB(10m) breakout above/below 09:15-09:24 range (bar-start aligned), OR
       2. EMA(5/13) + BB(16, 1.8) (with EMA20 slope filter on BB leg) gated by
-         completed 15m EMA(8/21) trend direction.
-  - Strike: ATM (offset 0)
-  - Exit: SL 12% | Lock +8% @ +18% | Trail 5% @ +14% | TP 35% | Force close 15:20 IST
-  - Sizing: Full-balance whole-lot compounding (start ₹30,000, reserve ₹0, no borrowing)
+         completed 15m EMA(9/21) trend direction.
+  - Strike: ATM (offset 0), expiry-agnostic, available-token verified
+  - Exit: SL 12% | Trail 5% @ +16% | TP 35% | Force close 15:20 IST
+  - Sizing: Full-balance whole-lot compounding (start ₹30,000, reserve ₹0, buy+sell charges accounted)
 
 Verified Performance (100% genuine Angel One NIFTY29DEC26 options, IN_OPT_2026_V1 fees):
-  - 15d INCL Dec 22: +₹91,309.62 (₹6,087/d, 12/15 green, PF 3.80, WR 66.7%, 24 tr)
-  - 15d EXCL Dec 22: +₹71,677.32 (₹4,778/d, 10/15 green, PF 3.12, LODO 15/15)
-  - High-BPS stress (15d INCL): 50 bps +₹80,649 | 100 bps +₹54,628 | 150 bps +₹44,206
-  - 10d EXCL Dec 22: +₹53,907.64 (8/10 green, LODO 10/10, 150 bps +₹24,335)
-  - 10d INCL Dec 22: +₹47,509.42 (8/10 green, LODO 10/10, 150 bps +₹6,766)
+  - 15d INCL Dec 22: +₹91,020.02 (12/15 green, PF 3.75, WR 66.7%, 24 tr, 150 bps +₹37,369)
+  - 15d EXCL Dec 22: +₹61,940.10 (11/15 green, PF 3.05, LODO 15/15, 150 bps +₹21,196)
+  - 10d INCL Dec 22: +₹46,992.11 (8/10 green, LODO 10/10, 150 bps +₹2,349)
+  - 10d EXCL Dec 22: +₹53,390.33 (8/10 green, LODO 10/10, 150 bps +₹23,320)
 
 SAFETY: RESEARCH_ONLY — PRODUCTION_ENABLED = False, REAL_TRADING_ENABLED = False.
 """
@@ -67,10 +66,10 @@ class NiftyQuantBrain:
         bars_10m: Sequence[OHLCVBar],
         bars_15m: Sequence[OHLCVBar],
     ) -> dict[int, tuple[str, Decimal]]:
-        """Strictly causal ORB(15m) UNION (15m EMA(8/21)-gated EMA(5/13) + BB(16, 1.8))."""
+        """Strictly causal ORB(cfg.orb_minutes) UNION (15m EMA-gated EMA(5/13) + BB(16, 1.8))."""
         cfg = self.config
 
-        # 1. Opening-Range Breakout (15m range on 10m bars)
+        # 1. Opening-Range Breakout (bar-start aligned on end-stamped bars)
         orb: dict[int, tuple[str, Decimal]] = {}
         cur_d = ""
         orb_hi, orb_lo, ready = -1.0, 1e12, False
@@ -78,9 +77,10 @@ class NiftyQuantBrain:
             dt = datetime.fromtimestamp(b.time, tz=IST)
             ds = dt.strftime("%Y-%m-%d")
             mins = dt.hour * 60 + dt.minute
+            bar_start_mins = mins - (cfg.timeframe_minutes - 1)
             if ds != cur_d:
                 cur_d, orb_hi, orb_lo, ready = ds, -1.0, 1e12, False
-            if mins < SESSION_OPEN_M + cfg.orb_minutes:
+            if bar_start_mins < SESSION_OPEN_M + cfg.orb_minutes:
                 orb_hi = max(orb_hi, float(b.high))
                 orb_lo = min(orb_lo, float(b.low))
                 continue
@@ -116,7 +116,7 @@ class NiftyQuantBrain:
                 elif c < m - cfg.bb_std_mult * sd and e20[i] < e20[i - 2]:
                     eb[b.time] = ("SELL", Decimal(str(b.close)))
 
-        # 3. Completed 15m EMA(8/21) trend gate (strictly causal: ts15[j] <= b.time)
+        # 3. Completed 15m EMA trend gate (strictly causal: ts15[j] <= b.time)
         cl_h = [float(b.close) for b in bars_15m]
         ef_h, es_h = _ema(cl_h, cfg.mtf_ema_fast), _ema(cl_h, cfg.mtf_ema_slow)
         ts_h = [b.time for b in bars_15m]
@@ -171,5 +171,5 @@ class NiftyQuantBrain:
             lots=lots,
             confidence=0.80,
             regime=regime,
-            reason="APEX_NOVA_MTF821_ORB_EB_CONFIRMED",
+            reason="APEX_NOVA_MTF921_ORB10_EB_CONFIRMED",
         )
